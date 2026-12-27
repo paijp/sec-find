@@ -1,5 +1,5 @@
 """Runs without root, network or systemd: uses a made-up tree in a temporary directory."""
-import contextlib, importlib.machinery, importlib.util, io, json, os, sqlite3, struct, sys, tempfile
+import contextlib, importlib.machinery, importlib.util, io, json, os, sqlite3, struct, subprocess, sys, tempfile
 
 sys.dont_write_bytecode = True
 SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -121,6 +121,7 @@ with tempfile.TemporaryDirectory() as t:
     ok("very deep directories are reported, and the rest is searched",
        ("UNKNOWN" in out[2] or int(out[2].split()[3]) > 0 or out[2].startswith("web 1 -"), out[3].split()[1]), (True, "3"))
     print("     ", out[2])
+    subprocess.run(["rm", "-rf", os.path.join(deep, "d")], check=True)     # too deep for Python to remove
     put(ST + "overlay/RM/merged/x")
     search.mounts = lambda: {os.path.join(search.STORAGE, "overlay", x, "merged"): "overlay" for x in ("RUN", "RM")}
     put(ST + "overlay-containers/volatile-containers.json", json.dumps([{"id": "3" * 64, "names": ["tmp"], "image": "i", "layer": "RM"}]).encode())

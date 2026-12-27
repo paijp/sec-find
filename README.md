@@ -72,8 +72,8 @@ An answer is complete only if it ends with `# END`. `UNKNOWN`, `unreadable` and
 
 - Containers of ordinary users are searched as plain files and counted under
   `HOST`; `packages` does not list them. The same goes for volumes and Docker.
-- `not-mounted` containers (stopped ones, and the helper container of a pod) are read layer by layer, so some deleted files may be
-  counted, and files under a renamed directory may be missed.
+- `not-mounted` containers (stopped ones, and the helper container of a pod) are
+  read layer by layer, so some deleted files may be counted, and files under a renamed directory may be missed.
   Just after a boot, containers that have not started yet are shown this way.
 - Files over 20 MB, contents of archives and databases, and network file systems.
 - Images without a container.
