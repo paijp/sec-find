@@ -248,7 +248,7 @@ def walk(place, n):
 def secret(inner):
     """Password hashes and ssh keys: no search for software needs to read them."""
     d, _, base = inner.rpartition("/")
-    return (re.fullmatch(r"g?shadow([-.].*)?", base) is not None or base.startswith("ssh_host_") and base.endswith("_key")
+    return (re.fullmatch(r"g?shadow(-|\.bak|\.\d+)?", base) is not None or base.startswith("ssh_host_") and base.endswith("_key")
             or d.endswith("/.ssh") and not base.endswith(".pub") and base not in ("authorized_keys", "known_hosts", "config"))
 
 

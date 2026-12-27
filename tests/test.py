@@ -50,10 +50,10 @@ with tempfile.TemporaryDirectory() as t:
             f.write(data)
         return p
     ST = "var/lib/containers/storage/"
-    put("srv/www/db.php", b"see https://www.adminer.org/ and adminer.org")
+    put("srv/www/db.php", b"see https://www.needle.org/ and needle.org")
     put("srv/www/index.php", b"hello")
     put("proc/x/skip.php"); put("net/x/skip.php"); put("run/tmpfs.php")
-    put("etc/shadow", b"adminer.org"); put("root/k", b"-----BEGIN OPENSSH PRIVATE KEY-----\nadminer.org")
+    put("etc/shadow", b"needle.org"); put("root/k", b"-----BEGIN OPENSSH PRIVATE KEY-----\nneedle.org")
     os.symlink("db.php", os.path.join(t, "root/srv/www/link.php")); os.makedirs(os.path.join(t, "root/srv/dir.php"))
     put(ST + "volumes/v/_data/vol.php")
     put(ST + "overlay/RUN/merged/app/wp-config.php")
@@ -103,17 +103,19 @@ with tempfile.TemporaryDirectory() as t:
     def counts(**req):
         return [x.split()[1:3] for x in run(do="find", **req)[1:]]
     ok("find by name", counts(name="*.php"), [["4", "2"], ["1", "0"], ["3", "0"]])
-    ok("find by name and text", counts(name="*.php", text=r"adminer\.org"), [["1", "0"], ["0", "0"], ["0", "0"]])
+    ok("find by name and text", counts(name="*.php", text=r"needle\.org"), [["1", "0"], ["0", "0"], ["0", "0"]])
     ok("upper layer hides the lower one", counts(text="^old$"), [["0", "0"], ["0", "0"], ["1", "0"]])
     ok("path", counts(path="/srv/*"), [["2", "3"], ["0", "0"], ["0", "0"]])
     ok("one place", len(run(do="find", name="x", place="web")), 2)
     ok("a container name cannot add a line", run(do="find", name="x")[3].split()[0], "old?HOST?0")
-    ok("no file name in the answer", any("adminer" in x or "db.php" in x for x in run(do="find", text="adminer")), False)
+    ok("no file name in the answer", any("needle" in x or "db.php" in x for x in run(do="find", text="needle")), False)
     ok("rpm and dpkg", run(do="packages")[:5],
        ["## HOST ", "nginx 2:1.26.3-16.el10", "(rpm: 1 packages in total)", "## web mounted example/img:1", "a 1:2-3"])
     ok("no database is not 'none'", run(do="packages")[-1].startswith("UNKNOWN"), True)
     ok("keys and hashes are withheld, network mounts are reported",
-       run(do="find", text="adminer")[1], "HOST 1 0 0 0 2 1 -")
+       run(do="find", text="needle")[1], "HOST 1 0 0 0 2 1 -")
+    ok("what counts as a secret", [search.secret(x) for x in ("/etc/shadow-", "/etc/ssh/ssh_host_rsa_key", "/home/a/.ssh/id_x",
+       "/usr/share/locale/ja/LC_MESSAGES/shadow.mo", "/usr/share/man/man5/shadow.5.gz", "/home/a/.ssh/id_x.pub")], [True] * 3 + [False] * 3)
     ok("unknown place", run(do="find", name="x", place="wbe")[1], "UNKNOWN: no such place: wbe")
     for bad_req in ({"do": "find", "txt": "x", "name": "y"}, {"do": "find", "name": 1}, {"do": "status", "place": "HOST"}):
         try:
@@ -135,7 +137,7 @@ with tempfile.TemporaryDirectory() as t:
         subprocess.run(["rm", "-rf", os.path.join(search.STORAGE, d)], check=True)     # too deep for Python
     search.FILE_TIME = 0.5
     put("srv/slow", b"a" * 40)
-    ok("a slow expression costs one file only", run(do="find", path="/srv/*", text="(a+)+b|adminer")[1], "HOST 1 0 1 0 0 1 -")
+    ok("a slow expression costs one file only", run(do="find", path="/srv/*", text="(a+)+b|needle")[1], "HOST 1 0 1 0 0 1 -")
     os.unlink(os.path.join(t, "root/srv/slow"))
     find_count, search.PLACE_TIME = search.count, -19
     search.count = lambda place, *a: place.name != "web" and find_count(place, *a) or __import__("time").sleep(60)
