@@ -90,7 +90,7 @@ with tempfile.TemporaryDirectory() as t:
     search.ROOT = os.path.join(t, "root")
     search.STORAGE = os.path.join(t, "root", ST.rstrip("/"))
     FS = {os.path.join(t, "root", d): fs for d, fs in (("proc", "proc"), ("net", "nfs4"), ("run", "tmpfs"))}
-    search.STORAGE_CONF = os.path.join(t, "storage.conf")
+    search.STORAGE_CONFS = [os.path.join(t, "storage.conf")]
     search.mounts = lambda: {**FS, os.path.join(search.STORAGE, "overlay/RUN/merged"): "overlay"}
 
     def run(**req):
@@ -101,13 +101,13 @@ with tempfile.TemporaryDirectory() as t:
         return out.getvalue().splitlines()
 
     def counts(**req):
-        return [x.split()[1:3] for x in run(do="find", **req)[1:]]
-    ok("find by name", counts(name="*.php"), [["4", "2"], ["1", "0"], ["3", "0"]])
-    ok("find by name and text", counts(name="*.php", text=r"needle\.org"), [["1", "0"], ["0", "0"], ["0", "0"]])
-    ok("upper layer hides the lower one", counts(text="^old$"), [["0", "0"], ["0", "0"], ["1", "0"]])
-    ok("path", counts(path="/srv/*"), [["2", "3"], ["0", "0"], ["0", "0"]])
+        return [x.split()[1:3] for x in run(do="find", **req)[1:] if not x.startswith("STORAGE")]
+    ok("find by name", counts(name="*.php"), [["3", "2"], ["1", "0"], ["1", "0"], ["3", "0"]])
+    ok("find by name and text", counts(name="*.php", text=r"needle\.org"), [["1", "0"], ["0", "0"], ["0", "0"], ["0", "0"]])
+    ok("upper layer hides the lower one", counts(text="^old$"), [["0", "0"], ["0", "0"], ["0", "0"], ["1", "0"]])
+    ok("path", counts(path="/srv/*"), [["2", "3"], ["0", "0"], ["0", "0"], ["0", "0"]])
     ok("one place", len(run(do="find", name="x", place="web")), 2)
-    ok("a container name cannot add a line", run(do="find", name="x")[3].split()[0], "old?HOST?0")
+    ok("a container name cannot add a line", run(do="find", name="x")[5].split()[0], "old?HOST?0")
     ok("no file name in the answer", any("needle" in x or "db.php" in x for x in run(do="find", text="needle")), False)
     ok("rpm and dpkg", run(do="packages")[:5],
        ["## HOST ", "nginx 2:1.26.3-16.el10", "(rpm: 1 packages in total)", "## web mounted example/img:1", "a 1:2-3"])
@@ -131,8 +131,8 @@ with tempfile.TemporaryDirectory() as t:
             os.mkdir("d"); os.chdir("d")
         os.chdir(here)
     out = run(do="find", name="*.php")
-    ok("very deep directories only add to unreadable", [x.split()[1:4] for x in out[1:]],
-       [["4", "2", "1"], ["1", "0", "1"], ["3", "0", "0"]])
+    ok("very deep directories only add to unreadable", [x.split()[1:4] for x in out[1:] if x[:7] != "STORAGE"],
+       [["3", "2", "0"], ["1", "0", "1"], ["1", "0", "1"], ["3", "0", "0"]])
     for d in ("overlay/RUN/merged/d", "volumes/v/_data/d"):
         subprocess.run(["rm", "-rf", os.path.join(search.STORAGE, d)], check=True)     # too deep for Python
     search.FILE_TIME = 0.5
@@ -146,8 +146,8 @@ with tempfile.TemporaryDirectory() as t:
     search.PLACE_TIME = 300
     search.count = lambda place, *a: os.abort() if place.name == "web" else find_count(place, *a)
     out = run(do="find", name="*.php")
-    ok("a crash does not hide the others", (out[1].split()[1], out[2], out[3].split()[1]),
-       ("4", "web UNKNOWN: the search crashed or was too slow", "3"))
+    ok("a crash does not hide the others", (out[1].split()[1], out[4], out[5].split()[1]),
+       ("3", "web UNKNOWN: the search crashed or was too slow", "3"))
     search.count = find_count
     merged = ST + "overlay/RUN/merged/"
     vdb = put(merged + "var/lib/rpm/rpmdb.sqlite", b"")
@@ -170,9 +170,19 @@ with tempfile.TemporaryDirectory() as t:
     os.unlink(os.path.join(t, "root", merged, "var/lib/dpkg/status"))
     ok("a link out of the container is not followed", run(do="packages", place="web")[1:],
        ["UNKNOWN: no package database that this program can read"])
-    open(search.STORAGE_CONF, "w").write('[storage]\n graphroot = "/srv/containers"\n')
-    ok("other container storage is reported", run(do="find", name="x")[-1].startswith("UNKNOWN: some"), True)
-    os.unlink(search.STORAGE_CONF)
+    open(search.STORAGE_CONFS[0], "w").write('[storage]\n graphroot = "/srv/containers"\n')
+    ok("other container storage is reported", run(do="find", name="x")[-1].startswith("UNKNOWN: there are"), True)
+    os.unlink(search.STORAGE_CONFS[0])
+    here = search.mounts
+    search.mounts = lambda: {**here(), os.path.join(search.STORAGE, "overlay/OTHER/merged"): "overlay"}
+    ok("a mounted container that is not listed is reported", run(do="status")[-1].startswith("UNKNOWN: there are"), True)
+    search.mounts = here
+    top = os.path.join(search.STORAGE, "overlay/TOP/diff/app")
+    for name in ("low.php", "renamed.php"):         # "metacopy": size but no data
+        with open(os.path.join(top, name), "wb") as f:
+            f.truncate(3)
+    out = [run(do="find", place="old?HOST?0", **q)[1].split()[1:4] for q in ({"text": "^old$"}, {"name": "low.php"})]
+    ok("a changed mode does not hide the data, a renamed file is reported", out, [["1", "0", "1"]] * 2)
     used = os.path.join(t, "used"); open(used, "w").close()
     ok("an approval works once", [entry.first_use(D, used), entry.first_use(D, used), entry.first_use(OTHER, used)], [True, False, True])
     put(ST + "overlay/RM/merged/x")

@@ -103,9 +103,14 @@ def main():
             s.connect(SOCK)
             s.sendall(request)
             s.shutdown(socket.SHUT_WR)
+            got = False
             while data := s.recv(65536):
+                got = True
                 sys.stdout.buffer.write(data)
                 sys.stdout.buffer.flush()
+        if not got:
+            print("UNKNOWN: no answer; another search is probably running. Ask again with a new nonce")
+            return 1
     except OSError as e:
         print("UNKNOWN: the search service failed (%s)" % type(e).__name__)
         return 1

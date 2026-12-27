@@ -5,12 +5,12 @@ May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
 see sec-find@.service. File contents and file names are never returned, only counts.
 The last line is always "# END"; without it the answer is incomplete.
 """
-import contextlib, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
+import contextlib, errno, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
 import hashlib, tempfile, time, urllib.parse
 
 ROOT = "/"
 STORAGE = "/var/lib/containers/storage"
-STORAGE_CONF = "/etc/containers/storage.conf"
+STORAGE_CONFS = ["/etc/containers/storage.conf", "/usr/share/containers/storage.conf"]
 # File systems without files that somebody stored there.
 PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "debugfs", "tracefs", "securityfs", "bpf",
              "pstore", "configfs", "hugetlbfs", "nsfs", "selinuxfs", "efivarfs", "binfmt_misc", "fusectl",
@@ -19,7 +19,7 @@ PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "debugfs"
 LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "overlay",
             "tmpfs", "devtmpfs", "ramfs", "squashfs", "erofs", "iso9660", "udf", "fuse.fuse-overlayfs"}
 MAX_FILE = 20 * 1024 * 1024
-MAX_DB = 500 * 1024 * 1024
+MAX_DB = 300 * 1024 * 1024
 MAX_PACKAGES = 50000
 MAX_DEPTH = 100
 FILE_TIME, PLACE_TIME, TOTAL_TIME = 10, 300, 1500     # seconds; RuntimeMaxSec= is above the last one
@@ -49,6 +49,15 @@ def mounts():
     return out
 
 
+def exists(path):
+    """Unlike os.path.exists(), raises if this cannot be found out."""
+    try:
+        os.stat(path)
+        return True
+    except FileNotFoundError:
+        return False
+
+
 def load(path):
     with open(path) as f:
         return json.load(f)
@@ -56,12 +65,12 @@ def load(path):
 
 def containers(mnt):
     """Containers of root's podman. Raises if there is storage that cannot be read."""
-    if not os.path.isdir(STORAGE):
+    if not exists(STORAGE):
         return []
     listed = []
     for f in ("containers.json", "volatile-containers.json"):   # the second one is for "podman run --rm"
         f = os.path.join(STORAGE, "overlay-containers", f)
-        if os.path.exists(f):
+        if exists(f):
             listed += load(f)
     if not listed:
         return []
@@ -79,35 +88,52 @@ def containers(mnt):
             continue
         roots = [os.path.join(base, "diff")]
         lower = os.path.join(base, "lower")
-        if os.path.exists(lower):
+        if exists(lower):
             with open(lower) as f:
                 roots += [os.path.join(STORAGE, "overlay", x) for x in f.read().strip().split(":") if x]
-        out.append(Place(name, [os.path.realpath(r) for r in roots], "not-mounted " + image, union=True))
+        out.append(Place(name, [os.path.realpath(r) for r in roots], "not-mounted(inexact) " + image, union=True))
     return out
 
 
-def elsewhere():
+def elsewhere(mnt, known):
     """Is there container storage of root that containers() does not know?"""
-    if os.path.exists(STORAGE_CONF):
-        with open(STORAGE_CONF) as f:
-            for d in re.findall(r"""^\s*graphroot\s*=\s*["']([^"']+)""", f.read(), re.M):
-                if os.path.realpath(d) != os.path.realpath(STORAGE):
-                    return True
-    for d in os.listdir(STORAGE) if os.path.isdir(STORAGE) else ():
+    for conf in STORAGE_CONFS:
+        if exists(conf):
+            with open(conf) as f:
+                for d in re.findall(r"""^\s*graphroot\s*=\s*["']([^"']+)""", f.read(), re.M):
+                    if os.path.realpath(d) != os.path.realpath(STORAGE):
+                        return True
+    for d in os.listdir(STORAGE) if exists(STORAGE) else ():
         f = os.path.join(STORAGE, d, "containers.json")
-        if d.endswith("-containers") and d != "overlay-containers" and os.path.exists(f) and load(f):
+        if d.endswith("-containers") and d != "overlay-containers" and exists(f) and load(f):
             return True
-    return False
+    used = {x for p in known for x in p.roots}      # a mounted image, or a container listed somewhere else
+    return any(m.startswith(os.path.join(STORAGE, "overlay") + "/") and m.endswith("/merged") and m not in used for m in mnt)
 
 
 def places():
-    mnt = mounts()
-    host = Place("HOST", [ROOT], prune=[os.path.join(STORAGE, "overlay")])
-    host.mnt = mnt
+    """HOST, STORAGE and the volumes, then the containers. Containers can write to
+    the volumes, so these are apart from HOST."""
+    mnt, volumes = mounts(), os.path.join(STORAGE, "volumes")
+    out = [Place("HOST", [ROOT], prune=[STORAGE])]
+    problems = []
     try:
-        return [host] + containers(mnt), "UNKNOWN: some containers are not in " + STORAGE if elsewhere() else ""
+        if exists(STORAGE):
+            out.append(Place("STORAGE", [STORAGE], prune=[os.path.join(STORAGE, "overlay"), volumes]))
+        for v in sorted(os.listdir(volumes)) if exists(volumes) else ():
+            out.append(Place("volume:" + clean(v), [os.path.join(volumes, v)]))
+    except OSError as e:
+        problems.append("UNKNOWN: could not list the volumes (%s)" % type(e).__name__)
+    for p in out:
+        p.mnt = mnt
+    try:
+        found = containers(mnt)
+        out += found
+        if elsewhere(mnt, found):
+            problems.append("UNKNOWN: there are containers or mounted images that this program does not know")
     except Exception as e:
-        return [host], "UNKNOWN: could not list the containers (%s)" % type(e).__name__
+        problems.append("UNKNOWN: could not list the containers (%s)" % type(e).__name__)
+    return out, "\n".join(problems)
 
 
 def isolated(place, work):
@@ -158,10 +184,10 @@ def empty_cache():
         shutil.rmtree(os.path.join(d, x), ignore_errors=True)
 
 
-def for_places(req, work):
+def for_places(req, work, volumes=True):
     todo, problem = places()
     want = req.get("place")
-    chosen = [p for p in todo if want in (None, p.name)]
+    chosen = [p for p in todo if want == p.name or want is None and (volumes or p.name == "HOST" or p.mnt is None)]
     if not chosen:
         print("UNKNOWN: no such place: " + clean(want))
     for p in chosen:
@@ -176,7 +202,23 @@ class TooSlow(Exception):
     pass
 
 
-def level(place, n, top, rel, fd, depth, seen, gone, deleted, known):
+def no_data(name, fd, st):
+    """Does this layer have only the metadata of the file ("metacopy")? The data is in a layer below."""
+    if not stat.S_ISREG(st.st_mode) or not st.st_size or st.st_blocks > 8 and st.st_blocks * 512 >= st.st_size:
+        return False
+    f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        os.lseek(f, 0, os.SEEK_DATA)
+        return False
+    except OSError as e:
+        if e.errno != errno.ENXIO:
+            raise
+        return True
+    finally:
+        os.close(f)
+
+
+def level(place, n, top, rel, fd, depth, seen, gone, deleted, known, meta):
     """One directory. Yields (path inside the place, its directory's fd, entry, is a file)."""
     with os.scandir(fd) as entries:
         while True:
@@ -209,7 +251,7 @@ def level(place, n, top, rel, fd, depth, seen, gone, deleted, known):
                         continue
                     sub = os.open(e.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
                     try:
-                        yield from level(place, n, top, inner, sub, depth + 1, seen, gone, deleted, known)
+                        yield from level(place, n, top, inner, sub, depth + 1, seen, gone, deleted, known, meta)
                     finally:
                         os.close(sub)
                     continue
@@ -218,9 +260,11 @@ def level(place, n, top, rel, fd, depth, seen, gone, deleted, known):
                     if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
                         deleted.add(inner)      # removed in this layer
                         continue
-                    if stat.S_ISREG(st.st_mode) and st.st_size and not st.st_blocks:
-                        continue                # only the metadata is in this layer; the data is below
+                    if no_data(e.name, fd, st):
+                        meta.add(inner)
+                        continue
                     seen.add(inner)
+                    meta.discard(inner)
                 if e.is_file(follow_symlinks=False):
                     yield inner, fd, e, True
                 elif e.is_symlink():
@@ -230,25 +274,29 @@ def level(place, n, top, rel, fd, depth, seen, gone, deleted, known):
 
 
 def walk(place, n):
-    seen, gone, known = set(), set(), set()
+    seen, gone, known, meta = set(), set(), set(), set()
     for root in place.roots:
         deleted = set()
+        if place.mnt and place.mnt.get(root, "ext4") not in LOCAL_FS:
+            n["skipped"] += 1
+            continue
         try:
             fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         except OSError:
             n["unreadable"] += 1
             continue
         try:
-            yield from level(place, n, root.rstrip("/"), "", fd, 0, seen, gone, deleted, known)
+            yield from level(place, n, root.rstrip("/"), "", fd, 0, seen, gone, deleted, known, meta)
         finally:
             os.close(fd)
         gone |= deleted         # hides the layers below only
+    n["unreadable"] += len(meta)        # renamed: the data is below under another name
 
 
 def secret(inner):
     """Password hashes and ssh keys: no search for software needs to read them."""
     d, _, base = inner.rpartition("/")
-    return (re.fullmatch(r"g?shadow(-|\.bak|\.\d+)?", base) is not None or base.startswith("ssh_host_") and base.endswith("_key")
+    return (re.fullmatch(r"(g?shadow|opasswd)(-|\.bak|\.\d+)?", base) is not None or base.startswith("ssh_host_") and base.endswith("_key")
             or d.endswith("/.ssh") and not base.endswith(".pub") and base not in ("authorized_keys", "known_hosts", "config"))
 
 
@@ -305,7 +353,7 @@ def count(place, n, name_re, path_re, text_re):
                     n["too_big"] += 1
                     continue
                 data = h.read(MAX_FILE)
-            if re.match(rb"\s*-----BEGIN [A-Z ]*PRIVATE KEY", data):
+            if re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
                 n["withheld"] += 1
                 continue
             signal.setitimer(signal.ITIMER_REAL, FILE_TIME)     # an expression can be very slow on a crafted file
@@ -314,7 +362,7 @@ def count(place, n, name_re, path_re, text_re):
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
             n["files"] += bool(hit)
-        except (OSError, TooSlow):
+        except (OSError, TooSlow, MemoryError):
             n["unreadable"] += 1
 
 
@@ -358,7 +406,7 @@ def open_in(place, inner):
                 if place.union and stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
                     return None         # removed in this layer
                 last = i == len(parts) - 1
-                if last and (not stat.S_ISREG(st.st_mode) or place.union and st.st_size and not st.st_blocks):
+                if last and (not stat.S_ISREG(st.st_mode) or place.union and no_data(part, fd, st)):
                     break
                 new = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (0 if last else os.O_DIRECTORY), dir_fd=fd)
                 os.close(fd)
@@ -369,7 +417,7 @@ def open_in(place, inner):
         except (FileNotFoundError, NotADirectoryError):
             pass
         except OSError as e:
-            if e.errno != 40:           # ELOOP: a link
+            if e.errno != errno.ELOOP:      # a link
                 raise
         finally:
             if fd is not None:
@@ -416,8 +464,8 @@ def listed(place, path, keys):
     for block in text.split("\n\n"):
         got = {k: line[len(k):] for line in block.split("\n") for k in keys if line.startswith(k)}
         # Half-installed packages count: their files are there.
-        if len(got) == 2 and not re.search(r"^Status: \S+ \S+ (not-installed|config-files)$", block, re.M):
-            out.append((got[keys[0]], got[keys[1]]))
+        if keys[0] in got and not re.search(r"^Status: \S+ \S+ (not-installed|config-files)$", block, re.M):
+            out.append((got[keys[0]], got.get(keys[1], "?")))
     return out
 
 
@@ -463,7 +511,7 @@ def packages(req):
             print("(%s: %d packages in total)" % (kind, len(got)))
         if not found:
             print("UNKNOWN: no package database that this program can read")
-    for_places(req, one)
+    for_places(req, one, volumes=False)
 
 
 # ---------------------------------------------------------------- status
@@ -505,7 +553,10 @@ def status(req):
     for d in ("/etc/modprobe.d", "/usr/local/lib/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"):
         for f in os.listdir(d) if os.path.isdir(d) else ():
             if f.endswith(".conf"):
-                conf += (read(os.path.join(d, f)) or "UNKNOWN") + "\n"
+                text = read(os.path.join(d, f))
+                if text is None:
+                    print("UNKNOWN: could not read a file in " + d)
+                conf += (text or "") + "\n"
     blocked = re.findall(r"^\s*install\s+([\w-]+)\s+(?:/usr)?/s?bin/(?:false|true)\s*$", conf, re.M)
     show("modules blocked in modprobe.d", " ".join(sorted(set(blocked))) or "none")
     show("modules not loaded automatically (blacklist)",
@@ -515,7 +566,7 @@ def status(req):
     show("units failed", failed if failed is None else failed or "none")
     show("timers", units("--type=timer", "--state=active"))
     todo, problem = places()
-    for p in todo[1:]:
+    for p in [p for p in todo if p.mnt is None]:
         print("container: %s %s" % (p.name, p.note))
     if problem:
         print(problem)

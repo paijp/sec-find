@@ -41,9 +41,10 @@ empty it afterwards.
 | the approval page | nothing |
 | both | ask anything: see package versions, and guess file contents with many yes/no questions |
 
-Password hashes (`shadow`) and private keys are never searched for `text`; they
-are counted as `withheld`. Passwords in other files, such as the settings of a
-web application, are not protected in this way.
+Password hashes (`shadow`), the private files in `.ssh` and PEM files with a
+private key are not searched for `text`; they are counted as `withheld`. Other
+secrets, such as passwords in the settings of a web application, are not
+protected in this way.
 
 Refused requests are logged, and their number is shown with each approved one.
 
@@ -74,7 +75,7 @@ printf %s "$r" | sha256sum | cut -d' ' -f1      # not on the caller; write this 
 printf %s "$r" | ssh -T ACCOUNT@host            # on the caller
 ```
 
-Optional: `"place"` (`HOST` or a container name), `"ignorecase": true`.
+Optional: `"place"` (a name from the answer, such as `HOST`, a container or `volume:NAME`), `"ignorecase": true`.
 
 | Column of `find` | Meaning |
 |---|---|
@@ -86,17 +87,21 @@ Optional: `"place"` (`HOST` or a container name), `"ignorecase": true`.
 | `skipped` | mounted network, fuse and other unusual file systems, not searched |
 
 **"0 files" means "not there" only if** the answer ends with `# END`, has no
-`UNKNOWN`, and the last four columns are 0 or explained. Somebody who is root in
-a container can cause such an `UNKNOWN`, but not hide other containers with it.
+`UNKNOWN`, the last four columns are 0 or explained, and the state is not
+`not-mounted(inexact)`. Somebody who is root in a container can cause `UNKNOWN`
+for that container and its volumes, and for `HOST` if a directory of the host is
+mounted into the container.
 
 ## What it does not see
 
-- Containers of ordinary users are searched as plain files and counted under
-  `HOST`; `packages` does not list them. The same goes for volumes and Docker.
+- Containers of ordinary users, and those of Docker, are searched as plain files
+  and counted under `HOST`; `packages` does not list them.
+- Files directly in `/dev` of the host (`/dev/shm` is searched).
 - Memory file systems mounted inside a container (often `/run` and `/tmp`), and
   programs that run after their file was deleted.
 - `not-mounted` containers (stopped ones, and the helper container of a pod) are
-  read layer by layer, so some deleted files may be counted, and files under a renamed directory may be missed.
+  read layer by layer: some deleted files may be counted, and renamed files or
+  directories may be missed. To be sure, search while the container is running.
   Just after a boot, containers that have not started yet are shown this way.
 - Contents of archives and databases, and images without a container.
 - Software that was not installed as a package is not in `packages`; use `find`.

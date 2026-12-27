@@ -36,6 +36,7 @@ Nice=10
 IOSchedulingClass=idle
 # LimitAS is per process: a search that needs too much memory fails alone.
 LimitAS=400M
+LimitFSIZE=350M
 MemoryMax=512M
 OOMPolicy=continue
 LimitCORE=0
