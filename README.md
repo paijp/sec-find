@@ -87,8 +87,8 @@ Optional: `"place"` (a name from the answer, such as `HOST`, a container or `vol
 | `skipped` | mounted network, fuse and other unusual file systems, not searched |
 
 Searching for `text` reads every matching file, which can take minutes for a large
-host. Give `name` or `path` too where possible. A place is given up after 15
-minutes, with `UNKNOWN`.
+host, because reading is limited to 30 MB/s. Give `name` or `path` too where possible. A place is given up after 15
+minutes, with `UNKNOWN`. Closing the ssh connection stops the search.
 
 **"0 files" means "not there" only if** the answer ends with `# END`, has no
 `UNKNOWN`, the last four columns are 0 or explained, and the state is not

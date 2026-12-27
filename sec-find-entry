@@ -6,7 +6,7 @@ approval page (URL in /etc/sec-find.conf), the page changed recently, and the
 request was not used before.
 SSH_ORIGINAL_COMMAND is ignored. Nothing from the caller is ever executed.
 """
-import fcntl, hashlib, os, re, signal, socket, sys, syslog, urllib.request
+import fcntl, hashlib, os, re, select, signal, socket, sys, syslog, urllib.request
 from email.utils import parsedate_to_datetime
 
 CONF = "/etc/sec-find.conf"
@@ -104,7 +104,11 @@ def main():
             s.sendall(request)
             s.shutdown(socket.SHUT_WR)
             got = False
-            while data := s.recv(65536):
+            # Ends if the caller has gone, which also ends the search.
+            p = select.poll()
+            p.register(s, select.POLLIN)
+            p.register(1, 0)
+            while not any(fd == 1 for fd, _ in p.poll()) and (data := s.recv(65536)):
                 got = True
                 sys.stdout.buffer.write(data)
                 sys.stdout.buffer.flush()

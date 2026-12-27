@@ -5,7 +5,7 @@ May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
 see sec-find@.service. File contents and file names are never returned, only counts.
 The last line is always "# END"; without it the answer is incomplete.
 """
-import contextlib, errno, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
+import errno, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
 import hashlib, tempfile, time, urllib.parse
 
 ROOT = "/"
@@ -160,22 +160,31 @@ def isolated(place, work):
     end, out = time.monotonic() + limit, b""
     while True:
         left = end - time.monotonic()
-        if left <= 0 or not select.select([r], [], [], left)[0]:
+        if left <= 0 or hung_up():
+            os.kill(pid, signal.SIGKILL)
             break
+        if not select.select([r], [], [], min(left, 2))[0]:
+            continue
         data = os.read(r, 65536)
         if not data:
             break
         out += data
     os.close(r)
-    with contextlib.suppress(OSError):
-        if time.monotonic() >= end:
-            os.kill(pid, signal.SIGKILL)
     ok = os.waitpid(pid, 0)[1] == 0
     empty_cache()
     print(out.decode("utf-8", "replace"), end="" if out.endswith(b"\n") or not out else "\n")
     if not ok:
         print("%s UNKNOWN: the search crashed or was too slow" % place.name)
     sys.stdout.flush()
+    if hung_up():
+        raise BrokenPipeError
+
+
+def hung_up():
+    """Has the caller gone? Then nobody needs the rest."""
+    p = select.poll()
+    p.register(1, 0)
+    return any(event & (select.POLLHUP | select.POLLERR) for _, event in p.poll(0))
 
 
 def empty_cache():

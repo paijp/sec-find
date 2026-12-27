@@ -38,10 +38,11 @@ IOSchedulingClass=idle
 LimitAS=256M
 LimitFSIZE=350M
 # Above MemoryHigh it is slowed down, and not the other programs of a small host.
-MemoryHigh=128M
+MemoryHigh=96M
 MemoryMax=256M
 CPUWeight=10
 IOWeight=10
+IOReadBandwidthMax=/ 30M
 OOMPolicy=continue
 LimitCORE=0
 TasksMax=16
