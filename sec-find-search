@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -I
+"""Started by systemd for each approved request; the request is on stdin.
+
+May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
+see sec-find@.service. File contents and file names are never returned, only counts.
+The last line is always "# END"; without it the answer is incomplete.
+"""
+import fnmatch, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, syslog, tempfile
+
+ROOT = "/"
+STORAGE = "/var/lib/containers/storage"
+SKIP = {"proc", "sys", "dev", "run"}
+LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "overlay"}
+MAX_FILE = 20 * 1024 * 1024
+
+
+def clean(s, n=120):
+    """Names come from people who may control a container: keep them on one line."""
+    return re.sub(r"[^A-Za-z0-9._:/@+~-]", "?", str(s))[:n]
+
+
+# ---------------------------------------------------------------- places
+
+class Place:
+    def __init__(self, name, roots, note="", union=False, prune=()):
+        self.name, self.roots, self.note = name, roots, note
+        self.union, self.prune = union, set(prune)
+
+
+def mounts():
+    out = {}
+    with open("/proc/self/mountinfo", errors="surrogateescape") as f:
+        for line in f:
+            a, _, b = line.partition(" - ")
+            path = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), a.split(" ")[4])
+            out[path] = b.split(" ")[0]
+    return out
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def containers(mnt):
+    """Containers of root's podman. Raises if there is storage that cannot be read."""
+    if not os.path.isdir(STORAGE):
+        return []
+    listing = os.path.join(STORAGE, "overlay-containers", "containers.json")
+    if not os.path.exists(listing):
+        return []
+    images = {}
+    for i in load(os.path.join(STORAGE, "overlay-images", "images.json")):
+        images[i["id"]] = (i.get("names") or ["<none>"])[0]
+    out = []
+    for c in load(listing):
+        name = clean((c.get("names") or [c["id"][:12]])[0])
+        image = clean(images.get(c.get("image"), "?"))
+        base = os.path.join(STORAGE, "overlay", c["layer"])
+        merged = os.path.join(base, "merged")
+        if merged in mnt:
+            out.append(Place(name, [merged], "running " + image))
+            continue
+        roots = [os.path.join(base, "diff")]
+        lower = os.path.join(base, "lower")
+        if os.path.exists(lower):
+            with open(lower) as f:
+                roots += [os.path.join(STORAGE, "overlay", x) for x in f.read().strip().split(":") if x]
+        out.append(Place(name, [os.path.realpath(r) for r in roots], "stopped " + image, union=True))
+    return out
+
+
+def places():
+    mnt = mounts()
+    host = Place("HOST", [ROOT], prune=[os.path.join(STORAGE, "overlay")])
+    host.mnt = mnt
+    try:
+        return [host] + containers(mnt), ""
+    except Exception as e:
+        return [host], "UNKNOWN: could not list the containers (%s)" % type(e).__name__
+
+
+# ---------------------------------------------------------------- find
+
+def walk(place, counts):
+    """Yield (path inside the place, directory fd, file name, stat)."""
+    seen, gone = set(), set()
+
+    def error(e):
+        counts["unreadable"] += 1
+
+    for root in place.roots:
+        if not os.path.isdir(root):
+            counts["unreadable"] += 1
+            continue
+        for top, dirs, files, fd in os.fwalk(root, onerror=error, follow_symlinks=False):
+            rel = os.path.relpath(top, root)
+            rel = "/" if rel == "." else "/" + rel
+            keep = []
+            for d in dirs:
+                p = os.path.join(top, d)
+                if rel == "/" and d in SKIP or p in place.prune:
+                    continue
+                if place.name == "HOST" and place.mnt.get(p, "ext4") not in LOCAL_FS:
+                    continue
+                if place.union and os.path.join(rel, d) in gone:
+                    continue
+                keep.append(d)
+            dirs[:] = keep
+            deleted = []
+            for name in files:
+                inner = os.path.join(rel, name)
+                if place.union and (inner in seen or inner in gone):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    counts["unreadable"] += 1
+                    continue
+                if place.union and stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
+                    deleted.append(inner)       # removed in this layer
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if place.union and st.st_size and not st.st_blocks:
+                    continue        # only the metadata is in this layer; the data is below
+                seen.add(inner)
+                yield inner, fd, name, st
+            place.pending = getattr(place, "pending", []) + deleted
+        gone.update(getattr(place, "pending", []))      # hides the layers below only
+
+
+def find(req):
+    name, path, text = req.get("name"), req.get("path"), req.get("text")
+    for v in (name, path, text):
+        if v is not None and not isinstance(v, str):
+            raise ValueError("name, path and text must be strings")
+    if not (name or path or text):
+        raise ValueError("give name, path or text")
+    flags = re.I if req.get("ignorecase") else 0
+    name_re = re.compile(fnmatch.translate(name), flags) if name else None
+    path_re = re.compile(fnmatch.translate(path), flags) if path else None
+    text_re = re.compile(text.encode(), flags | re.M) if text else None
+    todo, problem = places()
+    print("place files matches unreadable too_big state")
+    for place in todo:
+        if req.get("place") and req["place"] != place.name:
+            continue
+        n = {"files": 0, "matches": 0, "unreadable": 0, "too_big": 0}
+        for inner, fd, base, st in walk(place, n):
+            if name_re and not name_re.match(base) or path_re and not path_re.match(inner):
+                continue
+            if not text_re:
+                n["files"] += 1
+                continue
+            if st.st_size > MAX_FILE:
+                n["too_big"] += 1
+                continue
+            try:
+                f = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(f, "rb") as h:
+                    if not stat.S_ISREG(os.fstat(f).st_mode):
+                        continue
+                    hits = sum(1 for _ in text_re.finditer(h.read(MAX_FILE)))
+            except OSError:
+                n["unreadable"] += 1
+                continue
+            if hits:
+                n["files"] += 1
+                n["matches"] += hits
+        print(place.name, n["files"], n["matches"] if text_re else "-", n["unreadable"],
+              n["too_big"], place.note or "-", flush=True)
+    if problem:
+        print(problem)
+
+
+# ---------------------------------------------------------------- packages
+
+def rpm_header(blob):
+    """name, epoch, version, release from one header of the rpm database."""
+    count, _ = struct.unpack(">II", blob[:8])
+    data, got = 8 + 16 * count, {}
+    for i in range(count):
+        tag, kind, off, _ = struct.unpack(">IIII", blob[8 + 16 * i:24 + 16 * i])
+        if tag in (1000, 1001, 1002) and kind == 6:
+            end = blob.index(b"\0", data + off)
+            got[tag] = blob[data + off:end].decode("utf-8", "replace")
+        elif tag == 1003 and kind == 4:
+            got[tag] = struct.unpack(">I", blob[data + off:data + off + 4])[0]
+    epoch = "%d:" % got[1003] if got.get(1003) else ""
+    return got[1000], epoch + got[1001] + "-" + got[1002]
+
+
+def first(place, inner):
+    """The file as the place sees it, without following links out of it."""
+    for root in place.roots:
+        p = os.path.join(root, inner)
+        if os.path.realpath(p) != os.path.join(os.path.realpath(root), inner):
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode) and (st.st_blocks or not st.st_size):
+            return p
+    return None
+
+
+def packages_of(place):
+    for d in ("usr/lib/sysimage/rpm", "var/lib/rpm"):
+        db = first(place, d + "/rpmdb.sqlite")
+        if db:
+            with tempfile.TemporaryDirectory(dir=os.environ.get("RUNTIME_DIRECTORY")) as t:
+                copy = os.path.join(t, "db")
+                shutil.copyfile(db, copy)
+                if os.path.exists(db + "-wal"):     # changes not yet in the main file
+                    shutil.copyfile(db + "-wal", copy + "-wal", follow_symlinks=False)
+                con = sqlite3.connect(copy)
+                try:
+                    return [rpm_header(b) for (b,) in con.execute("select blob from Packages")]
+                finally:
+                    con.close()
+    for path, keys in (("var/lib/dpkg/status", ("Package: ", "Version: ")), ("lib/apk/db/installed", ("P:", "V:")),
+                       ("usr/lib/apk/db/installed", ("P:", "V:"))):
+        db = first(place, path)
+        if db:
+            with open(db, errors="replace") as f:
+                out = []
+                for block in f.read().split("\n\n"):
+                    got = {k: line[len(k):] for line in block.split("\n") for k in keys if line.startswith(k)}
+                    if len(got) == 2 and ("\nStatus: " not in block or re.search(r"^Status: \S+ \S+ installed$", block, re.M)):
+                        out.append((got[keys[0]], got[keys[1]]))
+                return out
+    return None
+
+
+def packages(req):
+    want = re.compile(fnmatch.translate(req.get("name") or "*"))
+    todo, problem = places()
+    for place in todo:
+        if req.get("place") and req["place"] != place.name:
+            continue
+        print("## %s %s" % (place.name, place.note))
+        try:
+            got = packages_of(place)
+        except Exception as e:
+            print("UNKNOWN: could not read the package database (%s)" % type(e).__name__)
+            continue
+        if not got:
+            print("UNKNOWN: no package database that this program can read")
+            continue
+        for n, v in sorted(got):
+            if want.match(n):
+                print(clean(n), clean(v))
+        print("(%d packages in total)" % len(got), flush=True)
+    if problem:
+        print(problem)
+
+
+# ---------------------------------------------------------------- status
+
+def status(req):
+    def read(path):
+        try:
+            with open(path, errors="replace") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def show(title, value):
+        print("%s: %s" % (title, "UNKNOWN" if value is None else value))
+
+    def units(*args):
+        try:
+            r = subprocess.run(["systemctl", "list-units", "--no-legend", "--plain", *args],
+                               capture_output=True, text=True, timeout=20)
+            return None if r.returncode else " ".join(clean(x.split()[0]) for x in r.stdout.splitlines() if x.strip())
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+
+    m = re.search(r'^PRETTY_NAME="?([^"\n]*)', read("/etc/os-release") or "", re.M)
+    show("os", m and re.sub(r"[^\w .()-]", "?", m[1]))
+    show("kernel running", os.uname().release)
+    m = re.search(r"^btime (\d+)", read("/proc/stat") or "", re.M)
+    show("boot time (unix)", m and m[1])
+    try:
+        show("kernels in /usr/lib/modules", " ".join(sorted(map(clean, os.listdir("/usr/lib/modules")))))
+    except OSError:
+        show("kernels in /usr/lib/modules", None)
+    show("lsm", read("/sys/kernel/security/lsm"))
+    enforce = read("/sys/fs/selinux/enforce")
+    show("selinux", {None: "off or UNKNOWN", "0": "permissive", "1": "enforcing"}.get(enforce, "UNKNOWN"))
+    mods = read("/proc/modules")
+    show("modules", mods and " ".join(sorted(x.split()[0] for x in mods.splitlines())))
+    blocked = set()
+    for d in ("/etc/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"):
+        for f in os.listdir(d) if os.path.isdir(d) else ():
+            if f.endswith(".conf"):
+                blocked.update(re.findall(r"^\s*install\s+([\w-]+)\s+(?:/usr)?/bin/(?:false|true)\s*$",
+                                          read(os.path.join(d, f)) or "", re.M))
+    show("modules blocked in modprobe.d", " ".join(sorted(blocked)) or "none")
+    show("services running", units("--type=service", "--state=running"))
+    failed = units("--state=failed")
+    show("units failed", failed if failed is None else failed or "none")
+    show("timers", units("--type=timer", "--state=active"))
+    todo, problem = places()
+    for p in todo[1:]:
+        print("container: %s %s" % (p.name, p.note))
+    if problem:
+        print(problem)
+
+
+def main():
+    syslog.openlog("sec-find", 0, syslog.LOG_AUTHPRIV)
+    raw = sys.stdin.buffer.read(4097)
+    try:
+        req = json.loads(raw)
+        action = {"find": find, "packages": packages, "status": status}[req["do"]]
+        syslog.syslog("request " + json.dumps(req)[:900])
+        action(req)
+    except BrokenPipeError:
+        return 1
+    except Exception as e:
+        print("FAILED: %s: %s" % (type(e).__name__, clean(e)))
+        return 1
+    print("# END")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

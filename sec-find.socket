@@ -1,0 +1,12 @@
+[Unit]
+Description=sec-find: requests from the ssh entry
+
+[Socket]
+ListenStream=/run/sec-find.sock
+SocketUser=@ACCOUNT@
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+
+[Install]
+WantedBy=sockets.target

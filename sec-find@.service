@@ -1,0 +1,39 @@
+[Unit]
+Description=sec-find: one read-only search
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/sec-find-search
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+# May read every file, and nothing else that root can do.
+DynamicUser=yes
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+# Cannot write, except in its own directory, which is removed at the end.
+ProtectSystem=strict
+RuntimeDirectory=sec-find
+RuntimeDirectoryMode=0700
+# DynamicUser implies PrivateTmp, which hides the real /tmp and /var/tmp.
+BindReadOnlyPaths=/tmp /var/tmp
+# No network. AF_UNIX is for systemctl and syslog.
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+# Limits
+Nice=10
+IOSchedulingClass=idle
+MemoryMax=512M
+TasksMax=16
+RuntimeMaxSec=600
