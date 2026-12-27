@@ -35,10 +35,14 @@ SystemCallFilter=~@privileged @resources
 Nice=10
 IOSchedulingClass=idle
 # LimitAS is per process: a search that needs too much memory fails alone.
-LimitAS=400M
+LimitAS=256M
 LimitFSIZE=350M
-MemoryMax=512M
+# Above MemoryHigh it is slowed down, and not the other programs of a small host.
+MemoryHigh=128M
+MemoryMax=256M
+CPUWeight=10
+IOWeight=10
 OOMPolicy=continue
 LimitCORE=0
 TasksMax=16
-RuntimeMaxSec=1800
+RuntimeMaxSec=3000

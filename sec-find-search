@@ -22,7 +22,7 @@ MAX_FILE = 20 * 1024 * 1024
 MAX_DB = 300 * 1024 * 1024
 MAX_PACKAGES = 50000
 MAX_DEPTH = 100
-FILE_TIME, PLACE_TIME, TOTAL_TIME = 10, 300, 1500     # seconds; RuntimeMaxSec= is above the last one
+FILE_TIME, PLACE_TIME, TOTAL_TIME = 10, 900, 2700     # seconds; RuntimeMaxSec= is above the last one
 START = time.monotonic()
 
 
@@ -353,7 +353,7 @@ def count(place, n, name_re, path_re, text_re):
                     n["too_big"] += 1
                     continue
                 data = h.read(MAX_FILE)
-            if re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
+            if b"PRIVATE KEY-----" in data and re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
                 n["withheld"] += 1
                 continue
             signal.setitimer(signal.ITIMER_REAL, FILE_TIME)     # an expression can be very slow on a crafted file

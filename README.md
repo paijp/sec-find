@@ -86,6 +86,10 @@ Optional: `"place"` (a name from the answer, such as `HOST`, a container or `vol
 | `withheld` | keys and password hashes, not searched for `text` |
 | `skipped` | mounted network, fuse and other unusual file systems, not searched |
 
+Searching for `text` reads every matching file, which can take minutes for a large
+host. Give `name` or `path` too where possible. A place is given up after 15
+minutes, with `UNKNOWN`.
+
 **"0 files" means "not there" only if** the answer ends with `# END`, has no
 `UNKNOWN`, the last four columns are 0 or explained, and the state is not
 `not-mounted(inexact)`. Somebody who is root in a container can cause `UNKNOWN`
