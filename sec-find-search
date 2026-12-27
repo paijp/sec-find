@@ -55,7 +55,7 @@ def containers(mnt):
         return []
     images = {}
     for i in load(os.path.join(STORAGE, "overlay-images", "images.json")):
-        images[i["id"]] = (i.get("names") or ["<none>"])[0]
+        images[i["id"]] = (i.get("names") or ["untagged"])[0]
     out = []
     for c in listed:
         name = clean((c.get("names") or [c["id"][:12]])[0])
@@ -289,7 +289,7 @@ def status(req):
             return None
 
     m = re.search(r'^PRETTY_NAME="?([^"\n]*)', read("/etc/os-release") or "", re.M)
-    show("os", m and re.sub(r"[^\w .()-]", "?", m[1]))
+    show("os", m and re.sub(r"[^\w ./()-]", "?", m[1]))
     show("kernel running", os.uname().release)
     m = re.search(r"^btime (\d+)", read("/proc/stat") or "", re.M)
     show("boot time (unix)", m and m[1])

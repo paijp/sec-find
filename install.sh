@@ -15,7 +15,7 @@ if [ "$mode" = uninstall ]; then
 	systemctl disable --now sec-find.socket
 	rm -f "$UNIT/sec-find.socket" "$UNIT/sec-find@.service" "$EXEC/sec-find-entry" "$EXEC/sec-find-search" "$CONF"
 	systemctl daemon-reload
-	userdel "$name"
+	userdel "$name"; userdel sec-find-search
 	rm -rf "$STATE" "$home" /var/cache/sec-find /var/cache/private/sec-find
 	echo "removed"; exit 0
 fi
@@ -42,6 +42,7 @@ if [ -z "$owner" ]; then
 	install -d -m 755 "$STATE"
 	install -m 600 -o "$name" /dev/null "$STATE/refused"
 fi
+id sec-find-search >/dev/null 2>&1 || useradd -r -M -d / -s /usr/sbin/nologin sec-find-search
 install -d -m 755 "$EXEC"
 install -m 755 sec-find-entry sec-find-search "$EXEC/"
 sed "s/@ACCOUNT@/$name/" sec-find.socket >"$UNIT/sec-find.socket"

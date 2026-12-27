@@ -5,7 +5,7 @@ caller (such as an AI agent) can check a host and its podman containers without
 getting a root shell.
 
 **Status: a prototype. `make test` passes, and it has been tried on one Rocky
-Linux 10 server.**
+Linux 10 and one Debian 13 server.**
 
 ## What the caller can do
 
