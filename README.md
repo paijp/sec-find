@@ -65,7 +65,11 @@ To update, check out the version you have reviewed and run `make ACCOUNT.install
 without `URL`, `FROM` and `KEY`. To change those, edit the two files in place.
 To remove everything, `make ACCOUNT.uninstall`.
 
-If the host filters outgoing traffic, allow the account DNS and https.
+If nftables filters outgoing traffic on the host, add `NFT='inet TABLE CHAIN'`,
+with the names of the output chain. This allows the account DNS and https with a
+rule in `/etc/nftables.d/zz-sec-find.nft`, and `uninstall` removes it again. It
+can also be given later, without `URL`, `FROM` and `KEY`. With another firewall,
+do the same by hand. `install` warns if the account cannot read the approval page.
 
 ## Use
 
