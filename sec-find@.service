@@ -12,10 +12,10 @@ DynamicUser=yes
 AmbientCapabilities=CAP_DAC_READ_SEARCH
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
-# Cannot write, except in its own directory, which is removed at the end.
+# Cannot write, except in /var/cache/sec-find.
 ProtectSystem=strict
-RuntimeDirectory=sec-find
-RuntimeDirectoryMode=0700
+CacheDirectory=sec-find
+CacheDirectoryMode=0700
 # DynamicUser implies PrivateTmp, which hides the real /tmp and /var/tmp.
 BindReadOnlyPaths=/tmp /var/tmp
 # No network. AF_UNIX is for systemctl and syslog.
@@ -23,6 +23,7 @@ PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
 PrivateDevices=yes
+ReadOnlyPaths=/dev/shm
 RestrictNamespaces=yes
 RestrictSUIDSGID=yes
 RestrictRealtime=yes

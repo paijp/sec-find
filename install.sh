@@ -16,7 +16,7 @@ if [ "$mode" = uninstall ]; then
 	rm -f "$UNIT/sec-find.socket" "$UNIT/sec-find@.service" "$EXEC/sec-find-entry" "$EXEC/sec-find-search" "$CONF"
 	systemctl daemon-reload
 	userdel "$name"
-	rm -rf "$STATE" "$home"
+	rm -rf "$STATE" "$home" /var/cache/sec-find /var/cache/private/sec-find
 	echo "removed"; exit 0
 fi
 

@@ -5,7 +5,7 @@ May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
 see sec-find@.service. File contents and file names are never returned, only counts.
 The last line is always "# END"; without it the answer is incomplete.
 """
-import fnmatch, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, syslog, tempfile
+import fnmatch, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, syslog, tempfile, urllib.parse
 
 ROOT = "/"
 STORAGE = "/var/lib/containers/storage"
@@ -46,27 +46,31 @@ def containers(mnt):
     """Containers of root's podman. Raises if there is storage that cannot be read."""
     if not os.path.isdir(STORAGE):
         return []
-    listing = os.path.join(STORAGE, "overlay-containers", "containers.json")
-    if not os.path.exists(listing):
+    listed = []
+    for f in ("containers.json", "volatile-containers.json"):   # the second one is for "podman run --rm"
+        f = os.path.join(STORAGE, "overlay-containers", f)
+        if os.path.exists(f):
+            listed += load(f)
+    if not listed:
         return []
     images = {}
     for i in load(os.path.join(STORAGE, "overlay-images", "images.json")):
         images[i["id"]] = (i.get("names") or ["<none>"])[0]
     out = []
-    for c in load(listing):
+    for c in listed:
         name = clean((c.get("names") or [c["id"][:12]])[0])
         image = clean(images.get(c.get("image"), "?"))
         base = os.path.join(STORAGE, "overlay", c["layer"])
         merged = os.path.join(base, "merged")
         if merged in mnt:
-            out.append(Place(name, [merged], "running " + image))
+            out.append(Place(name, [merged], "mounted " + image))
             continue
         roots = [os.path.join(base, "diff")]
         lower = os.path.join(base, "lower")
         if os.path.exists(lower):
             with open(lower) as f:
                 roots += [os.path.join(STORAGE, "overlay", x) for x in f.read().strip().split(":") if x]
-        out.append(Place(name, [os.path.realpath(r) for r in roots], "stopped " + image, union=True))
+        out.append(Place(name, [os.path.realpath(r) for r in roots], "not-mounted " + image, union=True))
     return out
 
 
@@ -191,6 +195,14 @@ def rpm_header(blob):
     return got[1000], epoch + got[1001] + "-" + got[1002]
 
 
+def rpm_read(uri):
+    con = sqlite3.connect(uri, uri=True)
+    try:
+        return [rpm_header(b) for (b,) in con.execute("select blob from Packages")]
+    finally:
+        con.close()
+
+
 def first(place, inner):
     """The file as the place sees it, without following links out of it."""
     for root in place.roots:
@@ -210,16 +222,14 @@ def packages_of(place):
     for d in ("usr/lib/sysimage/rpm", "var/lib/rpm"):
         db = first(place, d + "/rpmdb.sqlite")
         if db:
-            with tempfile.TemporaryDirectory(dir=os.environ.get("RUNTIME_DIRECTORY")) as t:
-                copy = os.path.join(t, "db")
+            wal = first(place, d + "/rpmdb.sqlite-wal")
+            if not wal or not os.path.getsize(wal):
+                return rpm_read("file:" + urllib.parse.quote(db) + "?mode=ro&immutable=1")
+            with tempfile.TemporaryDirectory(dir=os.environ.get("CACHE_DIRECTORY")) as t:
+                copy = os.path.join(t, "db")        # the newest changes are only in the wal file
                 shutil.copyfile(db, copy)
-                if os.path.exists(db + "-wal"):     # changes not yet in the main file
-                    shutil.copyfile(db + "-wal", copy + "-wal", follow_symlinks=False)
-                con = sqlite3.connect(copy)
-                try:
-                    return [rpm_header(b) for (b,) in con.execute("select blob from Packages")]
-                finally:
-                    con.close()
+                shutil.copyfile(wal, copy + "-wal")
+                return rpm_read("file:" + urllib.parse.quote(copy))
     for path, keys in (("var/lib/dpkg/status", ("Package: ", "Version: ")), ("lib/apk/db/installed", ("P:", "V:")),
                        ("usr/lib/apk/db/installed", ("P:", "V:"))):
         db = first(place, path)

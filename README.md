@@ -4,8 +4,8 @@ Answers "is this software on that server?" over ssh, so that an automated
 caller (such as an AI agent) can check a host and its podman containers without
 getting a root shell.
 
-**Status: a prototype. `make test` passes, but it has not been run on a real
-server yet.**
+**Status: a prototype. `make test` passes, and it has been tried on one Rocky
+Linux 10 server.**
 
 ## What the caller can do
 
@@ -60,7 +60,7 @@ If the host filters outgoing traffic, allow the account DNS and https.
 ```
 r='{"nonce":"'$(openssl rand -hex 16)'","do":"find","name":"*.php","text":"adminer\\.org"}'
 printf %s "$r" | sha256sum | cut -d' ' -f1      # write this to the approval page
-printf %s "$r" | ssh ACCOUNT@host
+printf %s "$r" | ssh -T ACCOUNT@host
 ```
 
 Optional: `"place"` (`HOST` or a container name), `"ignorecase": true`.
@@ -72,7 +72,7 @@ An answer is complete only if it ends with `# END`. `UNKNOWN`, `unreadable` and
 
 - Containers of ordinary users are searched as plain files and counted under
   `HOST`; `packages` does not list them. The same goes for volumes and Docker.
-- Stopped containers are read layer by layer, so some deleted files may be
+- `not-mounted` containers (stopped ones, and the helper container of a pod) are read layer by layer, so some deleted files may be
   counted, and files under a renamed directory may be missed.
 - Files over 20 MB, contents of archives and databases, and network file systems.
 - Images without a container.

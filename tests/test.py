@@ -67,6 +67,7 @@ with tempfile.TemporaryDirectory() as t:
     put(ST + "overlay-containers/containers.json", json.dumps([
         {"id": "1" * 64, "names": ["web"], "image": "i", "layer": "RUN"},
         {"id": "2" * 64, "names": ["old\nHOST 0"], "image": "i", "layer": "TOP"}]).encode())
+    put(ST + "overlay-containers/volatile-containers.json", b"[]")
     put(ST + "overlay/RUN/merged/var/lib/dpkg/status",
         b"Package: a\nStatus: install ok installed\nVersion: 1:2-3\n\nPackage: b\nStatus: deinstall ok config-files\nVersion: 9\n")
 
@@ -104,8 +105,17 @@ with tempfile.TemporaryDirectory() as t:
     ok("a container name cannot add a line", run(do="find", name="x")[3].split()[0], "old?HOST?0")
     ok("no file name in the answer", any("adminer" in x or "db.php" in x for x in run(do="find", text="adminer")), False)
     ok("rpm and dpkg", run(do="packages")[:5],
-       ["## HOST ", "nginx 2:1.26.3-16.el10", "(1 packages in total)", "## web running example/img:1", "a 1:2-3"])
+       ["## HOST ", "nginx 2:1.26.3-16.el10", "(1 packages in total)", "## web mounted example/img:1", "a 1:2-3"])
     ok("no database is not 'none'", run(do="packages")[-1].startswith("UNKNOWN"), True)
+    put(ST + "overlay/RM/merged/x")
+    search.mounts = lambda: {os.path.join(search.STORAGE, "overlay", x, "merged"): "overlay" for x in ("RUN", "RM")}
+    put(ST + "overlay-containers/volatile-containers.json", json.dumps([{"id": "3" * 64, "names": ["tmp"], "image": "i", "layer": "RM"}]).encode())
+    ok("podman run --rm", run(do="find", name="x")[-1], "tmp 1 - 0 0 mounted example/img:1")
+    con = sqlite3.connect(db, isolation_level=None)
+    con.execute("pragma journal_mode=wal")
+    con.execute("insert into Packages values (2, ?)", (head("newer", "1", "1", 0),))
+    ok("rpm changes still in the wal file", run(do="packages")[1], "newer 1-1")
+    con.close()
     os.unlink(os.path.join(search.STORAGE, "overlay-images/images.json"))
     ok("broken storage is reported", run(do="find", name="x")[-1].startswith("UNKNOWN"), True)
 
