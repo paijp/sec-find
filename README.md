@@ -5,7 +5,7 @@ caller (such as an AI agent) can check a host and its podman containers without
 getting a root shell.
 
 **Status: a prototype. `make test` passes, and it has been tried on one Rocky
-Linux 10 and one Debian 13 server.**
+Linux 10 (SELinux permissive) and one Debian 13 server.**
 
 ## What the caller can do
 
@@ -74,6 +74,7 @@ An answer is complete only if it ends with `# END`. `UNKNOWN`, `unreadable` and
   `HOST`; `packages` does not list them. The same goes for volumes and Docker.
 - `not-mounted` containers (stopped ones, and the helper container of a pod) are read layer by layer, so some deleted files may be
   counted, and files under a renamed directory may be missed.
+  Just after a boot, containers that have not started yet are shown this way.
 - Files over 20 MB, contents of archives and databases, and network file systems.
 - Images without a container.
 

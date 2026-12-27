@@ -24,7 +24,7 @@ def clean(s, n=120):
 class Place:
     def __init__(self, name, roots, note="", union=False, prune=()):
         self.name, self.roots, self.note = name, roots, note
-        self.union, self.prune = union, set(prune)
+        self.union, self.prune, self.mnt = union, set(prune), None
 
 
 def mounts():
@@ -105,7 +105,7 @@ def walk(place, counts):
                 p = os.path.join(top, d)
                 if rel == "/" and d in SKIP or p in place.prune:
                     continue
-                if place.name == "HOST" and place.mnt.get(p, "ext4") not in LOCAL_FS:
+                if place.mnt and place.mnt.get(p, "ext4") not in LOCAL_FS:
                     continue
                 if place.union and os.path.join(rel, d) in gone:
                     continue
@@ -151,31 +151,39 @@ def find(req):
         if req.get("place") and req["place"] != place.name:
             continue
         n = {"files": 0, "matches": 0, "unreadable": 0, "too_big": 0}
-        for inner, fd, base, st in walk(place, n):
-            if name_re and not name_re.match(base) or path_re and not path_re.match(inner):
-                continue
-            if not text_re:
-                n["files"] += 1
-                continue
-            if st.st_size > MAX_FILE:
-                n["too_big"] += 1
-                continue
-            try:
-                f = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-                with os.fdopen(f, "rb") as h:
-                    if not stat.S_ISREG(os.fstat(f).st_mode):
-                        continue
-                    hits = sum(1 for _ in text_re.finditer(h.read(MAX_FILE)))
-            except OSError:
-                n["unreadable"] += 1
-                continue
-            if hits:
-                n["files"] += 1
-                n["matches"] += hits
+        try:
+            count(place, n, name_re, path_re, text_re)
+        except Exception as e:      # one container must not hide the others
+            print("%s UNKNOWN: the search stopped (%s)" % (place.name, type(e).__name__), flush=True)
+            continue
         print(place.name, n["files"], n["matches"] if text_re else "-", n["unreadable"],
               n["too_big"], place.note or "-", flush=True)
     if problem:
         print(problem)
+
+
+def count(place, n, name_re, path_re, text_re):
+    for inner, fd, base, st in walk(place, n):
+        if name_re and not name_re.match(base) or path_re and not path_re.match(inner):
+            continue
+        if not text_re:
+            n["files"] += 1
+            continue
+        if st.st_size > MAX_FILE:
+            n["too_big"] += 1
+            continue
+        try:
+            f = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(f, "rb") as h:
+                if not stat.S_ISREG(os.fstat(f).st_mode):
+                    continue
+                hits = sum(1 for _ in text_re.finditer(h.read(MAX_FILE)))
+        except OSError:
+            n["unreadable"] += 1
+            continue
+        if hits:
+            n["files"] += 1
+            n["matches"] += hits
 
 
 # ---------------------------------------------------------------- packages

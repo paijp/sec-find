@@ -20,6 +20,7 @@ if [ "$mode" = uninstall ]; then
 	echo "removed"; exit 0
 fi
 
+[ -z "$key" ] || [[ $key =~ ^(ssh-ed25519|ecdsa-sha2-nistp[0-9]+|ssh-rsa)\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]+)?$ ]] || die "bad KEY"
 if [ -z "$owner" ]; then
 	[[ $url =~ ^https://[A-Za-z0-9./_-]+$ ]] || die "URL=https://... is needed"
 	[[ $from =~ ^[0-9a-fA-F.:,/]+$ ]] || die "FROM=address of the calling server is needed"
@@ -27,7 +28,6 @@ if [ -z "$owner" ]; then
 	[ ! -e "$home" ] || die "$home exists already"
 	useradd -r -M -d "$home" -s /bin/bash "$name" || die "useradd failed"
 fi
-[ -z "$key" ] || [[ $key =~ ^(ssh-ed25519|ecdsa-sha2-nistp[0-9]+|ssh-rsa)\ [A-Za-z0-9+/=]+(\ [A-Za-z0-9@._-]+)?$ ]] || die "bad KEY"
 
 set -e
 # Everything belongs to root, so the account cannot change what it may run.

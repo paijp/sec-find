@@ -107,6 +107,20 @@ with tempfile.TemporaryDirectory() as t:
     ok("rpm and dpkg", run(do="packages")[:5],
        ["## HOST ", "nginx 2:1.26.3-16.el10", "(1 packages in total)", "## web mounted example/img:1", "a 1:2-3"])
     ok("no database is not 'none'", run(do="packages")[-1].startswith("UNKNOWN"), True)
+    deep = os.path.join(search.STORAGE, "overlay/RUN/merged")
+    here = os.getcwd()
+    os.chdir(deep)
+    for _ in range(1500):
+        os.mkdir("d"); os.chdir("d")
+    os.chdir(here)
+    import resource
+    old = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (1024, old[1]))
+    out = run(do="find", name="*.php")
+    resource.setrlimit(resource.RLIMIT_NOFILE, old)
+    ok("very deep directories are reported, and the rest is searched",
+       ("UNKNOWN" in out[2] or int(out[2].split()[3]) > 0 or out[2].startswith("web 1 -"), out[3].split()[1]), (True, "3"))
+    print("     ", out[2])
     put(ST + "overlay/RM/merged/x")
     search.mounts = lambda: {os.path.join(search.STORAGE, "overlay", x, "merged"): "overlay" for x in ("RUN", "RM")}
     put(ST + "overlay-containers/volatile-containers.json", json.dumps([{"id": "3" * 64, "names": ["tmp"], "image": "i", "layer": "RM"}]).encode())
