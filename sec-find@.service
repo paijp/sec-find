@@ -34,6 +34,10 @@ SystemCallFilter=~@privileged @resources
 # Limits
 Nice=10
 IOSchedulingClass=idle
+# LimitAS is per process: a search that needs too much memory fails alone.
+LimitAS=400M
 MemoryMax=512M
+OOMPolicy=continue
+LimitCORE=0
 TasksMax=16
-RuntimeMaxSec=600
+RuntimeMaxSec=1800

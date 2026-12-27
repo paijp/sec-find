@@ -13,7 +13,7 @@ Linux 10 (SELinux permissive) and one Debian 13 server.**
 |---|---|
 | `status` | kernel, boot time, loaded and blocked modules, services, containers |
 | `packages` | name and version of rpm, dpkg and apk packages, per container |
-| `find` | **counts only**: files matching `name`, `path` (globs) and `text` (Python regular expression), per container |
+| `find` | **counts only**: files that match `name`, `path` (globs) and contain `text` (Python regular expression), per container |
 
 The caller cannot run commands, change files or read their contents.
 
@@ -27,15 +27,25 @@ able to log in to the other:
 
 1. Write the SHA-256 of the request to the approval page.
 2. Within 5 minutes, send the request over ssh.
-3. The searched host fetches the page. It searches only if the hash is there.
+3. The searched host fetches the page. It searches only if the hash is there and
+   was not used on this host before.
+
+**Compute the hash on a machine that is not the caller**, from a request that you
+wrote yourself. An attacker on the caller could otherwise show you the hash of
+their own request. Replace the whole page each time instead of adding to it, and
+empty it afterwards.
 
 | What an attacker has | What they can do |
 |---|---|
-| the ssh key | repeat a request approved in the last 5 minutes |
+| the ssh key, or the caller | use an approved request before you do, and falsify the answers that pass through the caller |
 | the approval page | nothing |
-| both | ask anything: see package versions, and guess file contents bit by bit from the counts |
+| both | ask anything: see package versions, and guess file contents with many yes/no questions |
 
-Refused requests are logged, and their number is shown with the next approved one.
+Password hashes (`shadow`) and private keys are never searched for `text`; they
+are counted as `withheld`. Passwords in other files, such as the settings of a
+web application, are not protected in this way.
+
+Refused requests are logged, and their number is shown with each approved one.
 
 ## Install
 
@@ -50,7 +60,8 @@ make ACCOUNT.install URL=https://www.example.com/PATH FROM=192.0.2.1
 the caller's public key in `/home/ACCOUNT/.ssh/authorized_keys`, where a line is
 prepared, or give it as `KEY='ssh-ed25519 ...'`.
 
-To update, check out the version you have reviewed and run `make ACCOUNT.install`.
+To update, check out the version you have reviewed and run `make ACCOUNT.install`
+without `URL`, `FROM` and `KEY`. To change those, edit the two files in place.
 To remove everything, `make ACCOUNT.uninstall`.
 
 If the host filters outgoing traffic, allow the account DNS and https.
@@ -59,24 +70,36 @@ If the host filters outgoing traffic, allow the account DNS and https.
 
 ```
 r='{"nonce":"'$(openssl rand -hex 16)'","do":"find","name":"*.php","text":"adminer\\.org"}'
-printf %s "$r" | sha256sum | cut -d' ' -f1      # write this to the approval page
-printf %s "$r" | ssh -T ACCOUNT@host
+printf %s "$r" | sha256sum | cut -d' ' -f1      # not on the caller; write this to the approval page
+printf %s "$r" | ssh -T ACCOUNT@host            # on the caller
 ```
 
 Optional: `"place"` (`HOST` or a container name), `"ignorecase": true`.
 
-An answer is complete only if it ends with `# END`. `UNKNOWN`, `unreadable` and
-`too_big` mean "could not check", not "not there".
+| Column of `find` | Meaning |
+|---|---|
+| `files` | matching files |
+| `other` | matching directories and symbolic links (not with `text`) |
+| `unreadable` | could not be read, took too long, or directories more than 100 deep |
+| `too_big` | over 20 MB, so not searched for `text` |
+| `withheld` | keys and password hashes, not searched for `text` |
+| `skipped` | mounted network, fuse and other unusual file systems, not searched |
+
+**"0 files" means "not there" only if** the answer ends with `# END`, has no
+`UNKNOWN`, and the last four columns are 0 or explained. Somebody who is root in
+a container can cause such an `UNKNOWN`, but not hide other containers with it.
 
 ## What it does not see
 
 - Containers of ordinary users are searched as plain files and counted under
   `HOST`; `packages` does not list them. The same goes for volumes and Docker.
+- Memory file systems mounted inside a container (often `/run` and `/tmp`), and
+  programs that run after their file was deleted.
 - `not-mounted` containers (stopped ones, and the helper container of a pod) are
   read layer by layer, so some deleted files may be counted, and files under a renamed directory may be missed.
   Just after a boot, containers that have not started yet are shown this way.
-- Files over 20 MB, contents of archives and databases, and network file systems.
-- Images without a container.
+- Contents of archives and databases, and images without a container.
+- Software that was not installed as a package is not in `packages`; use `find`.
 
 ## How it is confined
 

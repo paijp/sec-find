@@ -5,13 +5,25 @@ May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
 see sec-find@.service. File contents and file names are never returned, only counts.
 The last line is always "# END"; without it the answer is incomplete.
 """
-import fnmatch, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, syslog, tempfile, urllib.parse
+import contextlib, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
+import hashlib, tempfile, time, urllib.parse
 
 ROOT = "/"
 STORAGE = "/var/lib/containers/storage"
-SKIP = {"proc", "sys", "dev", "run"}
-LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "overlay"}
+STORAGE_CONF = "/etc/containers/storage.conf"
+# File systems without files that somebody stored there.
+PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "debugfs", "tracefs", "securityfs", "bpf",
+             "pstore", "configfs", "hugetlbfs", "nsfs", "selinuxfs", "efivarfs", "binfmt_misc", "fusectl",
+             "rpc_pipefs", "nfsd"}
+# Any other type (network, fuse, autofs, ...) is not searched, and counted as "skipped".
+LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "overlay",
+            "tmpfs", "devtmpfs", "ramfs", "squashfs", "erofs", "iso9660", "udf", "fuse.fuse-overlayfs"}
 MAX_FILE = 20 * 1024 * 1024
+MAX_DB = 500 * 1024 * 1024
+MAX_PACKAGES = 50000
+MAX_DEPTH = 100
+FILE_TIME, PLACE_TIME, TOTAL_TIME = 10, 300, 1500     # seconds; RuntimeMaxSec= is above the last one
+START = time.monotonic()
 
 
 def clean(s, n=120):
@@ -74,116 +86,236 @@ def containers(mnt):
     return out
 
 
+def elsewhere():
+    """Is there container storage of root that containers() does not know?"""
+    if os.path.exists(STORAGE_CONF):
+        with open(STORAGE_CONF) as f:
+            for d in re.findall(r"""^\s*graphroot\s*=\s*["']([^"']+)""", f.read(), re.M):
+                if os.path.realpath(d) != os.path.realpath(STORAGE):
+                    return True
+    for d in os.listdir(STORAGE) if os.path.isdir(STORAGE) else ():
+        f = os.path.join(STORAGE, d, "containers.json")
+        if d.endswith("-containers") and d != "overlay-containers" and os.path.exists(f) and load(f):
+            return True
+    return False
+
+
 def places():
     mnt = mounts()
     host = Place("HOST", [ROOT], prune=[os.path.join(STORAGE, "overlay")])
     host.mnt = mnt
     try:
-        return [host] + containers(mnt), ""
+        return [host] + containers(mnt), "UNKNOWN: some containers are not in " + STORAGE if elsewhere() else ""
     except Exception as e:
         return [host], "UNKNOWN: could not list the containers (%s)" % type(e).__name__
 
 
+def isolated(place, work):
+    """Run work(place) in a process of its own: a container that makes it crash, or
+    use up its memory or time, must not hide the other places."""
+    limit = min(PLACE_TIME + 20, TOTAL_TIME - (time.monotonic() - START))
+    if limit <= 0:
+        print("%s UNKNOWN: no time left" % place.name, flush=True)
+        return
+    sys.stdout.flush()
+    r, w = os.pipe()
+    pid = os.fork()
+    if not pid:
+        code = 1
+        try:
+            os.close(r)
+            sys.stdout = os.fdopen(w, "w", errors="replace")
+            work(place)
+            sys.stdout.flush()
+            code = 0
+        finally:
+            os._exit(code)
+    os.close(w)
+    end, out = time.monotonic() + limit, b""
+    while True:
+        left = end - time.monotonic()
+        if left <= 0 or not select.select([r], [], [], left)[0]:
+            break
+        data = os.read(r, 65536)
+        if not data:
+            break
+        out += data
+    os.close(r)
+    with contextlib.suppress(OSError):
+        if time.monotonic() >= end:
+            os.kill(pid, signal.SIGKILL)
+    ok = os.waitpid(pid, 0)[1] == 0
+    empty_cache()
+    print(out.decode("utf-8", "replace"), end="" if out.endswith(b"\n") or not out else "\n")
+    if not ok:
+        print("%s UNKNOWN: the search crashed or was too slow" % place.name)
+    sys.stdout.flush()
+
+
+def empty_cache():
+    d = os.environ.get("CACHE_DIRECTORY")
+    for x in os.listdir(d) if d else ():
+        shutil.rmtree(os.path.join(d, x), ignore_errors=True)
+
+
+def for_places(req, work):
+    todo, problem = places()
+    want = req.get("place")
+    chosen = [p for p in todo if want in (None, p.name)]
+    if not chosen:
+        print("UNKNOWN: no such place: " + clean(want))
+    for p in chosen:
+        isolated(p, work)
+    if problem:
+        print(problem)
+
+
 # ---------------------------------------------------------------- find
 
-def walk(place, counts):
-    """Yield (path inside the place, directory fd, file name, stat)."""
-    seen, gone = set(), set()
+class TooSlow(Exception):
+    pass
 
-    def error(e):
-        counts["unreadable"] += 1
 
+def level(place, n, top, rel, fd, depth, seen, gone, deleted, known):
+    """One directory. Yields (path inside the place, its directory's fd, entry, is a file)."""
+    with os.scandir(fd) as entries:
+        while True:
+            try:
+                e = next(entries, None)
+            except OSError:
+                n["unreadable"] += 1
+                return
+            if e is None:
+                return
+            inner = rel + "/" + e.name
+            if inner in gone or inner in seen:
+                continue
+            if place.mnt is not None:
+                full = top + inner
+                fs = place.mnt.get(full)
+                if fs in PSEUDO_FS or full in place.prune:
+                    continue
+                if fs and fs not in LOCAL_FS:
+                    n["skipped"] += 1
+                    continue
+            try:
+                if e.is_dir(follow_symlinks=False):
+                    if inner not in known:
+                        if place.union:
+                            known.add(inner)
+                        yield inner, fd, e, False
+                    if depth >= MAX_DEPTH:
+                        n["unreadable"] += 1
+                        continue
+                    sub = os.open(e.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        yield from level(place, n, top, inner, sub, depth + 1, seen, gone, deleted, known)
+                    finally:
+                        os.close(sub)
+                    continue
+                if place.union:
+                    st = e.stat(follow_symlinks=False)
+                    if stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
+                        deleted.add(inner)      # removed in this layer
+                        continue
+                    if stat.S_ISREG(st.st_mode) and st.st_size and not st.st_blocks:
+                        continue                # only the metadata is in this layer; the data is below
+                    seen.add(inner)
+                if e.is_file(follow_symlinks=False):
+                    yield inner, fd, e, True
+                elif e.is_symlink():
+                    yield inner, fd, e, False
+            except OSError:
+                n["unreadable"] += 1
+
+
+def walk(place, n):
+    seen, gone, known = set(), set(), set()
     for root in place.roots:
-        if not os.path.isdir(root):
-            counts["unreadable"] += 1
+        deleted = set()
+        try:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        except OSError:
+            n["unreadable"] += 1
             continue
-        for top, dirs, files, fd in os.fwalk(root, onerror=error, follow_symlinks=False):
-            rel = os.path.relpath(top, root)
-            rel = "/" if rel == "." else "/" + rel
-            keep = []
-            for d in dirs:
-                p = os.path.join(top, d)
-                if rel == "/" and d in SKIP or p in place.prune:
-                    continue
-                if place.mnt and place.mnt.get(p, "ext4") not in LOCAL_FS:
-                    continue
-                if place.union and os.path.join(rel, d) in gone:
-                    continue
-                keep.append(d)
-            dirs[:] = keep
-            deleted = []
-            for name in files:
-                inner = os.path.join(rel, name)
-                if place.union and (inner in seen or inner in gone):
-                    continue
-                try:
-                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                except OSError:
-                    counts["unreadable"] += 1
-                    continue
-                if place.union and stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
-                    deleted.append(inner)       # removed in this layer
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if place.union and st.st_size and not st.st_blocks:
-                    continue        # only the metadata is in this layer; the data is below
-                seen.add(inner)
-                yield inner, fd, name, st
-            place.pending = getattr(place, "pending", []) + deleted
-        gone.update(getattr(place, "pending", []))      # hides the layers below only
+        try:
+            yield from level(place, n, root.rstrip("/"), "", fd, 0, seen, gone, deleted, known)
+        finally:
+            os.close(fd)
+        gone |= deleted         # hides the layers below only
+
+
+def secret(inner):
+    """Password hashes and ssh keys: no search for software needs to read them."""
+    d, _, base = inner.rpartition("/")
+    return (re.fullmatch(r"g?shadow([-.].*)?", base) is not None or base.startswith("ssh_host_") and base.endswith("_key")
+            or d.endswith("/.ssh") and not base.endswith(".pub") and base not in ("authorized_keys", "known_hosts", "config"))
+
+
+COLUMNS = ("files", "other", "unreadable", "too_big", "withheld", "skipped")
 
 
 def find(req):
     name, path, text = req.get("name"), req.get("path"), req.get("text")
-    for v in (name, path, text):
-        if v is not None and not isinstance(v, str):
-            raise ValueError("name, path and text must be strings")
     if not (name or path or text):
         raise ValueError("give name, path or text")
     flags = re.I if req.get("ignorecase") else 0
     name_re = re.compile(fnmatch.translate(name), flags) if name else None
     path_re = re.compile(fnmatch.translate(path), flags) if path else None
     text_re = re.compile(text.encode(), flags | re.M) if text else None
-    todo, problem = places()
-    print("place files matches unreadable too_big state")
-    for place in todo:
-        if req.get("place") and req["place"] != place.name:
-            continue
-        n = {"files": 0, "matches": 0, "unreadable": 0, "too_big": 0}
+
+    def one(place):
+        n = dict.fromkeys(COLUMNS, 0)
         try:
             count(place, n, name_re, path_re, text_re)
-        except Exception as e:      # one container must not hide the others
-            print("%s UNKNOWN: the search stopped (%s)" % (place.name, type(e).__name__), flush=True)
-            continue
-        print(place.name, n["files"], n["matches"] if text_re else "-", n["unreadable"],
-              n["too_big"], place.note or "-", flush=True)
-    if problem:
-        print(problem)
+        except Exception as e:
+            print("%s UNKNOWN: the search stopped (%s); found so far: %d" % (place.name, type(e).__name__, n["files"]))
+            return
+        print(place.name, *(n[c] for c in COLUMNS), place.note or "-")
+    print("place", *COLUMNS, "state")
+    for_places(req, one)
 
 
 def count(place, n, name_re, path_re, text_re):
-    for inner, fd, base, st in walk(place, n):
-        if name_re and not name_re.match(base) or path_re and not path_re.match(inner):
+    end = time.monotonic() + PLACE_TIME
+
+    def alarm(*_):
+        raise TooSlow
+    signal.signal(signal.SIGALRM, alarm)
+    for inner, fd, e, is_file in walk(place, n):
+        if time.monotonic() > end:
+            raise TooSlow
+        if name_re and not name_re.match(e.name) or path_re and not path_re.match(inner):
             continue
         if not text_re:
-            n["files"] += 1
+            n["files" if is_file else "other"] += 1
             continue
-        if st.st_size > MAX_FILE:
-            n["too_big"] += 1
+        if not is_file:
+            continue
+        if secret(inner):
+            n["withheld"] += 1
             continue
         try:
-            f = os.open(base, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            f = os.open(e.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
             with os.fdopen(f, "rb") as h:
-                if not stat.S_ISREG(os.fstat(f).st_mode):
+                st = os.fstat(f)
+                if not stat.S_ISREG(st.st_mode):
                     continue
-                hits = sum(1 for _ in text_re.finditer(h.read(MAX_FILE)))
-        except OSError:
+                if st.st_size > MAX_FILE:
+                    n["too_big"] += 1
+                    continue
+                data = h.read(MAX_FILE)
+            if re.match(rb"\s*-----BEGIN [A-Z ]*PRIVATE KEY", data):
+                n["withheld"] += 1
+                continue
+            signal.setitimer(signal.ITIMER_REAL, FILE_TIME)     # an expression can be very slow on a crafted file
+            try:
+                hit = text_re.search(data)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+            n["files"] += bool(hit)
+        except (OSError, TooSlow):
             n["unreadable"] += 1
-            continue
-        if hits:
-            n["files"] += 1
-            n["matches"] += hits
 
 
 # ---------------------------------------------------------------- packages
@@ -206,73 +338,132 @@ def rpm_header(blob):
 def rpm_read(uri):
     con = sqlite3.connect(uri, uri=True)
     try:
-        return [rpm_header(b) for (b,) in con.execute("select blob from Packages")]
+        if con.execute("select type from sqlite_master where name = 'Packages'").fetchall() != [("table",)]:
+            raise ValueError("no table")
+        rows = con.execute("select blob from Packages limit %d" % (MAX_PACKAGES + 1))
+        return [rpm_header(b) for (b,) in rows]
     finally:
         con.close()
 
 
-def first(place, inner):
-    """The file as the place sees it, without following links out of it."""
+def open_in(place, inner):
+    """(open file, path) as the place sees it, or None. Links are not followed: they could lead out of it."""
     for root in place.roots:
-        p = os.path.join(root, inner)
-        if os.path.realpath(p) != os.path.join(os.path.realpath(root), inner):
-            continue
+        fd = None
         try:
-            st = os.lstat(p)
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode) and (st.st_blocks or not st.st_size):
-            return p
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            parts = inner.split("/")
+            for i, part in enumerate(parts):
+                st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+                if place.union and stat.S_ISCHR(st.st_mode) and st.st_rdev == 0:
+                    return None         # removed in this layer
+                last = i == len(parts) - 1
+                if last and (not stat.S_ISREG(st.st_mode) or place.union and st.st_size and not st.st_blocks):
+                    break
+                new = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (0 if last else os.O_DIRECTORY), dir_fd=fd)
+                os.close(fd)
+                fd = new
+                if last and stat.S_ISREG(os.fstat(fd).st_mode):
+                    f, fd = os.fdopen(fd, "rb"), None
+                    return f, os.path.join(root, inner)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as e:
+            if e.errno != 40:           # ELOOP: a link
+                raise
+        finally:
+            if fd is not None:
+                os.close(fd)
     return None
 
 
-def packages_of(place):
-    for d in ("usr/lib/sysimage/rpm", "var/lib/rpm"):
-        db = first(place, d + "/rpmdb.sqlite")
-        if db:
-            wal = first(place, d + "/rpmdb.sqlite-wal")
-            if not wal or not os.path.getsize(wal):
-                return rpm_read("file:" + urllib.parse.quote(db) + "?mode=ro&immutable=1")
-            with tempfile.TemporaryDirectory(dir=os.environ.get("CACHE_DIRECTORY")) as t:
-                copy = os.path.join(t, "db")        # the newest changes are only in the wal file
-                shutil.copyfile(db, copy)
-                shutil.copyfile(wal, copy + "-wal")
-                return rpm_read("file:" + urllib.parse.quote(copy))
-    for path, keys in (("var/lib/dpkg/status", ("Package: ", "Version: ")), ("lib/apk/db/installed", ("P:", "V:")),
-                       ("usr/lib/apk/db/installed", ("P:", "V:"))):
-        db = first(place, path)
-        if db:
-            with open(db, errors="replace") as f:
-                out = []
-                for block in f.read().split("\n\n"):
-                    got = {k: line[len(k):] for line in block.split("\n") for k in keys if line.startswith(k)}
-                    if len(got) == 2 and ("\nStatus: " not in block or re.search(r"^Status: \S+ \S+ installed$", block, re.M)):
-                        out.append((got[keys[0]], got[keys[1]]))
-                return out
-    return None
+def size(f):
+    return os.fstat(f.fileno()).st_size
+
+
+def rpm(place, d):
+    got = open_in(place, d + "/rpmdb.sqlite")
+    if not got:
+        return None
+    db, path = got
+    wal = open_in(place, d + "/rpmdb.sqlite-wal")
+    with db:
+        if not wal or not size(wal[0]):
+            return rpm_read("file:" + urllib.parse.quote(path) + "?mode=ro&immutable=1")
+        with wal[0], tempfile.TemporaryDirectory(dir=os.environ.get("CACHE_DIRECTORY")) as t:
+            if size(db) + size(wal[0]) > MAX_DB:
+                raise ValueError("too big")
+            copy = os.path.join(t, "db")        # the newest changes are only in the wal file
+            for src, dst in ((db, copy), (wal[0], copy + "-wal")):
+                left = size(src)                # not more, even if the file grows
+                with open(dst, "wb") as f:
+                    while left > 0 and (data := src.read(min(left, 1 << 20))):
+                        f.write(data)
+                        left -= len(data)
+            return rpm_read("file:" + urllib.parse.quote(copy))
+
+
+def listed(place, path, keys):
+    """dpkg and apk: a text file with one block per package."""
+    got = open_in(place, path)
+    if not got:
+        return None
+    with got[0] as f:
+        if size(f) > MAX_FILE:
+            raise ValueError("too big")
+        text = f.read(MAX_FILE).decode("utf-8", "replace")
+    out = []
+    for block in text.split("\n\n"):
+        got = {k: line[len(k):] for line in block.split("\n") for k in keys if line.startswith(k)}
+        # Half-installed packages count: their files are there.
+        if len(got) == 2 and not re.search(r"^Status: \S+ \S+ (not-installed|config-files)$", block, re.M):
+            out.append((got[keys[0]], got[keys[1]]))
+    return out
+
+
+def unsupported(place, path):
+    got = open_in(place, path)
+    if got:
+        got[0].close()
+        raise ValueError("unsupported format")
+
+
+DPKG, APK = ("Package: ", "Version: "), ("P:", "V:")
+DATABASES = (       # all of them are read: a second one must not hide the first
+    ("rpm", rpm, "usr/lib/sysimage/rpm"), ("rpm", rpm, "var/lib/rpm"),
+    ("old rpm", unsupported, "var/lib/rpm/Packages"), ("old rpm", unsupported, "var/lib/rpm/Packages.db"),
+    ("old rpm", unsupported, "usr/lib/sysimage/rpm/Packages.db"),
+    ("dpkg", lambda p, path: listed(p, path, DPKG), "var/lib/dpkg/status"),
+    ("apk", lambda p, path: listed(p, path, APK), "lib/apk/db/installed"),
+    ("apk", lambda p, path: listed(p, path, APK), "usr/lib/apk/db/installed"))
 
 
 def packages(req):
-    want = re.compile(fnmatch.translate(req.get("name") or "*"))
-    todo, problem = places()
-    for place in todo:
-        if req.get("place") and req["place"] != place.name:
-            continue
+    want = re.compile(fnmatch.translate(req.get("name") or "*"), re.I if req.get("ignorecase") else 0)
+
+    def one(place):
         print("## %s %s" % (place.name, place.note))
-        try:
-            got = packages_of(place)
-        except Exception as e:
-            print("UNKNOWN: could not read the package database (%s)" % type(e).__name__)
-            continue
-        if not got:
+        found = False
+        for kind, read, path in DATABASES:
+            try:
+                got = read(place, path)
+            except Exception as e:
+                print("UNKNOWN: could not read the %s database /%s (%s)" % (kind, path, type(e).__name__))
+                found = True
+                continue
+            if got is None:
+                continue
+            found = True
+            if not got or len(got) > MAX_PACKAGES:
+                print("UNKNOWN: the %s database /%s is empty or too big" % (kind, path))
+                continue
+            for n, v in sorted(got):
+                if want.match(n):
+                    print(clean(n), clean(v))
+            print("(%s: %d packages in total)" % (kind, len(got)))
+        if not found:
             print("UNKNOWN: no package database that this program can read")
-            continue
-        for n, v in sorted(got):
-            if want.match(n):
-                print(clean(n), clean(v))
-        print("(%d packages in total)" % len(got), flush=True)
-    if problem:
-        print(problem)
+    for_places(req, one)
 
 
 # ---------------------------------------------------------------- status
@@ -310,13 +501,15 @@ def status(req):
     show("selinux", {None: "off or UNKNOWN", "0": "permissive", "1": "enforcing"}.get(enforce, "UNKNOWN"))
     mods = read("/proc/modules")
     show("modules", mods and " ".join(sorted(x.split()[0] for x in mods.splitlines())))
-    blocked = set()
-    for d in ("/etc/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"):
+    conf = ""
+    for d in ("/etc/modprobe.d", "/usr/local/lib/modprobe.d", "/usr/lib/modprobe.d", "/run/modprobe.d"):
         for f in os.listdir(d) if os.path.isdir(d) else ():
             if f.endswith(".conf"):
-                blocked.update(re.findall(r"^\s*install\s+([\w-]+)\s+(?:/usr)?/bin/(?:false|true)\s*$",
-                                          read(os.path.join(d, f)) or "", re.M))
-    show("modules blocked in modprobe.d", " ".join(sorted(blocked)) or "none")
+                conf += (read(os.path.join(d, f)) or "UNKNOWN") + "\n"
+    blocked = re.findall(r"^\s*install\s+([\w-]+)\s+(?:/usr)?/s?bin/(?:false|true)\s*$", conf, re.M)
+    show("modules blocked in modprobe.d", " ".join(sorted(set(blocked))) or "none")
+    show("modules not loaded automatically (blacklist)",
+         " ".join(sorted(set(re.findall(r"^\s*blacklist\s+([\w-]+)", conf, re.M)))) or "none")
     show("services running", units("--type=service", "--state=running"))
     failed = units("--state=failed")
     show("units failed", failed if failed is None else failed or "none")
@@ -328,14 +521,30 @@ def status(req):
         print(problem)
 
 
+KEYS = {"find": {"name", "path", "text", "place", "ignorecase"}, "packages": {"name", "place", "ignorecase"}, "status": set()}
+
+
+def check(req):
+    """A misspelt key must not look like "nothing found"."""
+    unknown = set(req) - {"do", "nonce"} - KEYS[req["do"]]
+    if unknown:
+        raise ValueError("unknown key " + " ".join(sorted(unknown)))
+    for k, v in req.items():
+        if not isinstance(v, bool if k == "ignorecase" else str):
+            raise ValueError("wrong type of " + k)
+
+
 def main():
     syslog.openlog("sec-find", 0, syslog.LOG_AUTHPRIV)
     raw = sys.stdin.buffer.read(4097)
     try:
         req = json.loads(raw)
-        action = {"find": find, "packages": packages, "status": status}[req["do"]]
-        syslog.syslog("request " + json.dumps(req)[:900])
-        action(req)
+        check(req)
+        text, digest = json.dumps(req), hashlib.sha256(raw).hexdigest()
+        for i in range(0, len(text), 800):
+            syslog.syslog("request %s %s" % (digest[:16], text[i:i + 800]))
+        empty_cache()
+        {"find": find, "packages": packages, "status": status}[req["do"]](req)
     except BrokenPipeError:
         return 1
     except Exception as e:
