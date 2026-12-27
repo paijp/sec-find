@@ -352,7 +352,8 @@ def count(place, n, name_re, path_re, text_re):
                 if st.st_size > MAX_FILE:
                     n["too_big"] += 1
                     continue
-                data = h.read(MAX_FILE)
+                data = None     # before the next one is read
+                data = h.read(max(st.st_size, 65536))   # asking for more would need the memory
             if b"PRIVATE KEY-----" in data and re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
                 n["withheld"] += 1
                 continue
