@@ -86,9 +86,19 @@ Optional: `"place"` (a name from the answer, such as `HOST`, a container or `vol
 | `files` | matching files |
 | `other` | matching directories and symbolic links (not with `text`) |
 | `unreadable` | could not be read, took too long, or directories more than 100 deep |
-| `too_big` | over 20 MB, so not searched for `text` |
+| `too_big` | not searched for `text`: over 20 MB, or over 200 MB if `name` or `path` has no wildcard (`*`, `?`, `[`) |
 | `withheld` | keys and password hashes, not searched for `text` |
 | `skipped` | mounted network, fuse and other unusual file systems, not searched |
+
+To look into a file over 20 MB, such as a library, give its exact name:
+`"name":"libnode.so.127","text":"node-v22\\.24\\.0"`. Symbolic links are not
+followed, so give the name of the file itself.
+
+Files up to 20 MB are read into memory, larger ones are mapped (`mmap`), which
+needs little memory of its own. Mapping is not used for all files because the
+search of the whole place ends with `UNKNOWN` if a mapped file becomes shorter
+meanwhile. That can happen to one of the many files of a wide search, such as a
+log, but hardly to a library that was given by name.
 
 Searching for `text` reads every matching file, which can take minutes for a large
 host, because reading is limited to 30 MB/s. Give `name` or `path` too where possible. A place is given up after 15
@@ -104,6 +114,8 @@ mounted into the container.
 
 - Containers of ordinary users, and those of Docker, are searched as plain files
   and counted under `HOST`; `packages` does not list them.
+- A container that another program also mounts somewhere else, such as in `/run`,
+  is counted under `HOST` too.
 - Files directly in `/dev` of the host (`/dev/shm` is searched).
 - Memory file systems mounted inside a container (often `/run` and `/tmp`), and
   programs that run after their file was deleted.

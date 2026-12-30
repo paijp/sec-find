@@ -5,7 +5,7 @@ May read every file (CAP_DAC_READ_SEARCH) but has no network and cannot write;
 see sec-find@.service. File contents and file names are never returned, only counts.
 The last line is always "# END"; without it the answer is incomplete.
 """
-import errno, fnmatch, json, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
+import errno, fnmatch, json, mmap, os, re, select, shutil, signal, sqlite3, stat, struct, subprocess, sys, syslog
 import hashlib, tempfile, time, urllib.parse
 
 ROOT = "/"
@@ -19,10 +19,11 @@ PSEUDO_FS = {"proc", "sysfs", "cgroup", "cgroup2", "devpts", "mqueue", "debugfs"
 LOCAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "overlay",
             "tmpfs", "devtmpfs", "ramfs", "squashfs", "erofs", "iso9660", "udf", "fuse.fuse-overlayfs"}
 MAX_FILE = 20 * 1024 * 1024
+MAX_NAMED = 200 * 1024 * 1024    # if name or path has no wildcard; LimitAS= has room for one of these
 MAX_DB = 300 * 1024 * 1024
 MAX_PACKAGES = 50000
 MAX_DEPTH = 100
-FILE_TIME, PLACE_TIME, TOTAL_TIME = 10, 900, 2700     # seconds; RuntimeMaxSec= is above the last one
+FILE_TIME, NAMED_TIME, PLACE_TIME, TOTAL_TIME = 10, 60, 900, 2700     # seconds; RuntimeMaxSec= is above the last one
 START = time.monotonic()
 
 
@@ -320,11 +321,12 @@ def find(req):
     name_re = re.compile(fnmatch.translate(name), flags) if name else None
     path_re = re.compile(fnmatch.translate(path), flags) if path else None
     text_re = re.compile(text.encode(), flags | re.M) if text else None
+    named = any(x and not re.search(r"[*?\[]", x) for x in (name, path))
 
     def one(place):
         n = dict.fromkeys(COLUMNS, 0)
         try:
-            count(place, n, name_re, path_re, text_re)
+            count(place, n, name_re, path_re, text_re, MAX_NAMED if named else MAX_FILE)
         except Exception as e:
             print("%s UNKNOWN: the search stopped (%s); found so far: %d" % (place.name, type(e).__name__, n["files"]))
             return
@@ -333,7 +335,7 @@ def find(req):
     for_places(req, one)
 
 
-def count(place, n, name_re, path_re, text_re):
+def count(place, n, name_re, path_re, text_re, max_file):
     end = time.monotonic() + PLACE_TIME
 
     def alarm(*_):
@@ -358,21 +360,28 @@ def count(place, n, name_re, path_re, text_re):
                 st = os.fstat(f)
                 if not stat.S_ISREG(st.st_mode):
                     continue
-                if st.st_size > MAX_FILE:
+                if st.st_size > max_file:
                     n["too_big"] += 1
                     continue
                 data = None     # before the next one is read
-                data = h.read(max(st.st_size, 65536))   # asking for more would need the memory
-            if b"PRIVATE KEY-----" in data and re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
+                big = st.st_size > MAX_FILE
+                # The kernel can drop mapped pages again, unlike a copy in memory. But a mapped file that
+                # becomes shorter crashes the search of this place (SIGBUS), so not for every file.
+                if big:
+                    data = mmap.mmap(f, st.st_size, access=mmap.ACCESS_READ)
+                else:
+                    data = h.read(max(st.st_size, 65536))   # asking for more would need the memory
+            # Not "in": for a mmap it only looks for single bytes.
+            if data.find(b"PRIVATE KEY-----") >= 0 and re.search(rb"\A\s*-----BEGIN [A-Z ]*PRIVATE KEY|PRIVATE KEY-----\s+[A-Za-z0-9+/]{40}", data):
                 n["withheld"] += 1
                 continue
-            signal.setitimer(signal.ITIMER_REAL, FILE_TIME)     # an expression can be very slow on a crafted file
+            signal.setitimer(signal.ITIMER_REAL, NAMED_TIME if big else FILE_TIME)     # an expression can be very slow on a crafted file
             try:
                 hit = text_re.search(data)
             finally:
                 signal.setitimer(signal.ITIMER_REAL, 0)
             n["files"] += bool(hit)
-        except (OSError, TooSlow, MemoryError):
+        except (OSError, TooSlow, MemoryError, ValueError):     # ValueError: it became shorter before mmap
             n["unreadable"] += 1
 
 

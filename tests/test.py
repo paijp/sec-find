@@ -139,6 +139,56 @@ with tempfile.TemporaryDirectory() as t:
     put("srv/slow", b"a" * 40)
     ok("a slow expression costs one file only", run(do="find", path="/srv/*", text="(a+)+b|needle")[1], "HOST 1 0 1 0 0 1 -")
     os.unlink(os.path.join(t, "root/srv/slow"))
+
+    # big files: searched for text only if name or path has no wildcard
+    def big(name, size, start=b"", middle=b"", end=b""):
+        p = put("srv/" + name, start)
+        with open(p, "r+b") as f:
+            f.seek(size // 2); f.write(middle)
+            f.seek(size - len(end)); f.write(end)
+            f.truncate(size)
+        return p
+    MB = 1 << 20
+    host = lambda **req: run(do="find", **req)[1]
+    lib = big("lib.so.1", 30 * MB, end=b"node-v22.24.0")
+    ok("big file, exact name", host(name="lib.so.1", text=r"node-v22\.24\.0$"), "HOST 1 0 0 0 0 1 -")
+    ok("big file, exact path", host(path="/srv/lib.so.1", text=r"node-v22\.24\.0"), "HOST 1 0 0 0 0 1 -")
+    ok("big file, exact name, no match", host(name="lib.so.1", text=r"node-v26"), "HOST 0 0 0 0 0 1 -")
+    ok("big file, a match longer than any block", host(name="lib.so.1", text=r"(?s)\A.*node-v22"), "HOST 1 0 0 0 0 1 -")
+    for w in ("lib.so.*", "lib.so.?", "lib.so.[1]"):
+        ok("big file, wildcard " + w, host(name=w, text="node-v22"), "HOST 0 0 0 1 0 1 -")
+    ok("big file, only text", host(text="node-v22"), "HOST 0 0 0 1 2 1 -")
+    big("huge", search.MAX_NAMED + 1, end=b"needle")
+    ok("too big even with an exact name", host(name="huge", text="needle"), "HOST 0 0 0 1 0 1 -")
+    os.unlink(os.path.join(t, "root/srv/huge"))
+    big("k1", 30 * MB, start=b"-----BEGIN RSA PRIVATE KEY-----\n", end=b"needle")
+    big("k2", 30 * MB, middle=b"x PRIVATE KEY-----\n" + b"A" * 60, end=b"needle")
+    ok("big file with a key at the start is withheld", host(name="k1", text="needle"), "HOST 0 0 0 0 1 1 -")
+    ok("big file with a key inside is withheld", host(name="k2", text="needle"), "HOST 0 0 0 0 1 1 -")
+    big("slow", 30 * MB, start=b"a" * 40)
+    search.NAMED_TIME = 0.5
+    ok("a slow expression on a big file", host(name="slow", text="(a+)+b"), "HOST 0 0 1 0 0 1 -")
+    search.NAMED_TIME = 60
+    real_map = search.mmap.mmap
+
+    def shrinks(f, size, access):       # somebody shortens the file at the worst moment
+        if when == "before":
+            os.truncate(lib, 100)
+        m = real_map(f, size, access=access)
+        os.truncate(lib, 100)
+        return m
+    search.mmap.mmap = shrinks
+    when = "before"
+    ok("shortened before it is mapped: not 'none'", host(name="lib.so.1", text="node"), "HOST 0 0 1 0 0 1 -")
+    when = "after"
+    big("lib.so.1", 30 * MB)
+    out = run(do="find", name="lib.so.1", text="node")
+    ok("shortened during the search: not 'none'", (out[1], out[4].split()[:2]),
+       ("HOST UNKNOWN: the search crashed or was too slow", ["web", "0"]))
+    search.mmap.mmap = real_map
+    for x in ("lib.so.1", "k1", "k2", "slow"):
+        os.unlink(os.path.join(t, "root/srv", x))
+
     find_count, search.PLACE_TIME = search.count, -19
     search.count = lambda place, *a: place.name != "web" and find_count(place, *a) or __import__("time").sleep(60)
     out = run(do="find", name="x", place="web")
