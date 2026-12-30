@@ -535,6 +535,19 @@ def packages(req):
 
 # ---------------------------------------------------------------- status
 
+# To see from outside which version is installed. Every request starts the program anew, so the file is what runs.
+PARTS = (("search", os.path.abspath(__file__)), ("entry", os.path.join(os.path.dirname(os.path.abspath(__file__)), "sec-find-entry")),
+         ("unit", "/etc/systemd/system/sec-find@.service"))
+
+
+def version(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read(MAX_FILE)).hexdigest()[:12]
+    except OSError:
+        return "UNKNOWN"
+
+
 def status(req):
     def read(path):
         try:
@@ -554,6 +567,21 @@ def status(req):
         except (OSError, subprocess.TimeoutExpired):
             return None
 
+    def failures(names):
+        """Why and when each unit failed: fixed words and numbers of systemd, never text from a log."""
+        want = ("Id", "Result", "ExecMainStatus", "StateChangeTimestamp")
+        try:
+            r = subprocess.run(["systemctl", "show", "-p", ",".join(want), "--", *names], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            r = None
+        got = [dict(x.split("=", 1) for x in b.splitlines() if "=" in x) for b in r.stdout.split("\n\n")] if r and not r.returncode else []
+        for g in got:
+            if g.get("Id"):
+                print("failed unit: %s result=%s status=%s since=%s" % (clean(g["Id"]), *(re.sub(r"[^\w :+-]", "?", g.get(k) or "?") for k in want[1:])))
+        if len(got) != len(names):
+            print("UNKNOWN: could not read the details of the failed units")
+
+    show("sec-find", " ".join("%s=%s" % (k, version(f)) for k, f in PARTS))
     m = re.search(r'^PRETTY_NAME="?([^"\n]*)', read("/etc/os-release") or "", re.M)
     show("os", m and re.sub(r"[^\w ./()-]", "?", m[1]))
     show("kernel running", os.uname().release)
@@ -583,6 +611,8 @@ def status(req):
     show("services running", units("--type=service", "--state=running"))
     failed = units("--state=failed")
     show("units failed", failed if failed is None else failed or "none")
+    if failed:
+        failures(failed.split())
     show("timers", units("--type=timer", "--state=active"))
     todo, problem = places()
     for p in [p for p in todo if p.mnt is None]:

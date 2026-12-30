@@ -225,6 +225,29 @@ with tempfile.TemporaryDirectory() as t:
     os.unlink(search.STORAGE_CONFS[0])
     here = search.mounts
     search.mounts = lambda: {**here(), os.path.join(search.STORAGE, "overlay/OTHER/merged"): "overlay"}
+    import hashlib, types
+    real_run = search.subprocess.run
+
+    def systemctl(cmd, **kw):
+        if cmd[1] == "show":
+            asked.append(cmd[cmd.index("--") + 1:])
+            return types.SimpleNamespace(returncode=0, stdout=shown)
+        return types.SimpleNamespace(returncode=0, stdout="a.service loaded failed failed x\n-.mount loaded failed failed y\n" if "--state=failed" in cmd else "")
+    search.subprocess.run, asked = systemctl, []
+    shown = ("Id=a.service\nResult=exit-code\nExecMainStatus=2\nStateChangeTimestamp=Wed 2026-12-30 07:34:11 JST\n\n"
+             "Id=-.mount\nResult=timeout\nStateChangeTimestamp=Wed 2026-12-30 07:34:12 JST\n")
+    out = run(do="status")
+    ok("failed units with reason and time", [x for x in out if x.startswith("failed unit")],
+       ["failed unit: a.service result=exit-code status=2 since=Wed 2026-12-30 07:34:11 JST",
+        "failed unit: -.mount result=timeout status=? since=Wed 2026-12-30 07:34:12 JST"])
+    ok("asked for these units only", asked, [["a.service", "-.mount"]])
+    shown = "Id=a.service\nResult=x\x1b[31m;$(id)\n"
+    out = run(do="status")
+    ok("missing details are reported, odd characters are not passed on",
+       [x for x in out if "failed unit" in x], ["failed unit: a.service result=x??31m???id? status=? since=?", "UNKNOWN: could not read the details of the failed units"])
+    search.subprocess.run = real_run
+    with open(os.path.join(SRC, "sec-find-search"), "rb") as f:
+        ok("version", run(do="status")[0].split()[:2], ["sec-find:", "search=" + hashlib.sha256(f.read()).hexdigest()[:12]])
     ok("a mounted container that is not listed is reported", run(do="status")[-1].startswith("UNKNOWN: there are"), True)
     search.mounts = here
     top = os.path.join(search.STORAGE, "overlay/TOP/diff/app")

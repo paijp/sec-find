@@ -11,7 +11,7 @@ Linux 10 (SELinux permissive) and one Debian 13 server.**
 
 | `do` | Answer |
 |---|---|
-| `status` | kernel, boot time, loaded and blocked modules, services, containers |
+| `status` | version of sec-find, kernel, boot time, loaded and blocked modules, services, containers; for failed units also the kind of failure, the exit status and the time, but no log text |
 | `packages` | name and version of rpm, dpkg and apk packages, per container |
 | `find` | **counts only**: files that match `name`, `path` (globs) and contain `text` (Python regular expression), per container |
 
@@ -62,7 +62,11 @@ the caller's public key in `/home/ACCOUNT/.ssh/authorized_keys`, where a line is
 prepared, or give it as `KEY='ssh-ed25519 ...'`.
 
 To update, check out the version you have reviewed and run `make ACCOUNT.install`
-without `URL`, `FROM` and `KEY`. To change those, edit the two files in place.
+without `URL`, `FROM` and `KEY`. To see from the caller whether a host was forgotten,
+compare the line `sec-find:` of `status` with
+`sha256sum sec-find-search sec-find-entry sec-find@.service | cut -c1-12`. A
+version without this line is older. This finds forgotten updates, not a host
+that lies. To change those, edit the two files in place.
 To remove everything, `make ACCOUNT.uninstall`.
 
 If nftables filters outgoing traffic on the host, add `NFT='inet TABLE CHAIN'`,
